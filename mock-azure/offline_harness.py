@@ -47,14 +47,14 @@ class Obj:
 
 
 def to_sdk(raw: dict) -> Obj:
-    """Convert one raw-ARM JSON blob into the attribute object the SDK yields."""
-    props = raw.get("properties") or {}
-    hooks = {}
-    if "hardwareProfile" in props:
-        hooks["hardware_profile"] = Obj(vm_size=props["hardwareProfile"].get("vmSize", "") or "")
-    if "addressSpace" in props:
-        hooks["address_space"] = props["addressSpace"]
+    """Convert one raw-ARM JSON blob into what resources.list() really yields.
 
+    The real list API returns identity, SKU and tags but never `properties`
+    (its $expand only accepts createdTime, changedTime, provisioningState), so
+    `properties` is None here. That is what hid the $0-VM bug: an earlier
+    version of this fake handed back a `.hardware_profile` object that real
+    Azure never sends. VM sizes come from FakeComputeManagementClient instead.
+    """
     sku = raw.get("sku")
     return Obj(
         id=raw["id"],
@@ -62,7 +62,7 @@ def to_sdk(raw: dict) -> Obj:
         type=raw["type"],
         location=raw.get("location"),          # may be "" on purpose
         sku=(Obj(name=sku.get("name") or "", tier=sku.get("tier") or "") if sku else None),
-        properties=Obj(**hooks),               # no hardware_profile unless a VM
+        properties=None,                       # the list API never returns properties
         tags=raw.get("tags") or {},
         kind=raw.get("kind"),
         zones=raw.get("zones"),
@@ -97,6 +97,28 @@ class FakeResourceManagementClient:
         self.subscription_id = subscription_id
         self._raw = json.loads(RAW_PATH.read_text(encoding="utf-8"))
         self.resources = _ResourcesApi(self._raw.get(subscription_id, {}))
+
+
+class _VirtualMachinesApi:
+    def __init__(self, raw: dict):
+        self.raw = raw
+
+    def list_all(self):
+        """Like Compute's virtual_machines.list_all(): VM models with a
+        snake_case `.hardware_profile.vm_size`."""
+        out = []
+        for r in self.raw.get("Microsoft.Compute/virtualMachines", []):
+            hw = (r.get("properties") or {}).get("hardwareProfile") or {}
+            out.append(Obj(id=r["id"], name=r["name"], location=r.get("location"),
+                           hardware_profile=Obj(vm_size=hw.get("vmSize"))))
+        return out
+
+
+class FakeComputeManagementClient:
+    def __init__(self, credential=None, subscription_id=None):
+        self.subscription_id = subscription_id
+        raw = json.loads(RAW_PATH.read_text(encoding="utf-8"))
+        self.virtual_machines = _VirtualMachinesApi(raw.get(subscription_id, {}))
 
 
 class _SubscriptionsApi:
@@ -175,6 +197,7 @@ def install(monkeypatch, fail_on: str | None = None):
 
     monkeypatch.setattr(az_res, "ResourceManagementClient", FakeResourceManagementClient)
     monkeypatch.setattr(az_res, "SubscriptionClient", FakeSubscriptionClient)
+    monkeypatch.setattr(az_res, "ComputeManagementClient", FakeComputeManagementClient)
 
     recorder = PriceApiRecorder(fail_on=fail_on)
     az_price._price_cache.clear()                 # module-level cache

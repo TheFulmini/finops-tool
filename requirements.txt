@@ -4,6 +4,9 @@ azure-identity==1.25.3
 # Azure SDK - Resource management (list resources across subscriptions)
 azure-mgmt-resource==26.0.0
 
+# Azure SDK - Compute (VM sizes: the generic resource list does not return them)
+azure-mgmt-compute==39.0.0
+
 # Azure SDK - Subscription management (discover all accessible subscriptions)
 azure-mgmt-subscription==3.1.1
 

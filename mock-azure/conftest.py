@@ -8,6 +8,8 @@ they are built on demand instead.
 """
 
 import subprocess
+
+import pytest
 import sys
 from pathlib import Path
 
@@ -41,3 +43,15 @@ def _ensure_fixtures() -> None:
 
 
 _ensure_fixtures()
+
+
+@pytest.fixture(autouse=True)
+def _offline_compute(monkeypatch):
+    """Never let a test reach the real Compute API.
+
+    Many tests patch only ResourceManagementClient; VM sizes now come from
+    ComputeManagementClient, so it is faked for every test in this folder.
+    """
+    import providers.azure.resources as az_res
+    import offline_harness as H
+    monkeypatch.setattr(az_res, "ComputeManagementClient", H.FakeComputeManagementClient)
