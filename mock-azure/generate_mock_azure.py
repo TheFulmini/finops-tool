@@ -103,15 +103,23 @@ def arm(sub, mg, rg, name, rtype, location, sku_name="", sku_tier="", vm_size=""
     #
     # Flattening it to /providers/Microsoft.Sql/servers/databases/maindb would
     # produce an id that does not exist in Azure and that no parent id prefixes.
+    #
+    # The name follows the ARM generic listing, which returns a nested
+    # resource's name with its ancestry: "sql-prod-ecom/maindb", not "maindb"
+    # (Microsoft's own `az resource list` output shows "akvrotation-sql/master").
+    # A fixture with the bare leaf name would hide any code that prefixes the
+    # parent a second time.
     if parent_name and rtype.count("/") >= 2:
         namespace, parent_segment, *rest = rtype.split("/")
         path = f"{namespace}/{parent_segment}/{parent_name}/{'/'.join(rest)}"
+        arm_name = f"{parent_name}/{name}"
     else:
         path = rtype
+        arm_name = name
 
     r = {
         "id": f"/subscriptions/{sub}/resourceGroups/{rg}/providers/{path}/{name}",
-        "name": name,
+        "name": arm_name,
         "type": rtype,
         "location": location,
         "resourceGroup": rg,
@@ -533,7 +541,9 @@ for sub, name, state, mg in SUBSCRIPTIONS:
         for server, ch in sql_databases(sub, prg):
             RAW[sub][NESTED_TYPE].append(ch)
             sk, st = safe_sku(ch)
-            NORMALIZED.append((sub, name, prg, f"{server}/{ch['name']}", NESTED_TYPE,
+            # ch["name"] is already "server/db", as ARM returns it
+            assert ch["name"].startswith(server + "/"), ch["name"]
+            NORMALIZED.append((sub, name, prg, ch["name"], NESTED_TYPE,
                                ch.get("location") or parent.get("location") or "", sk, st))
             COUNTED[NESTED_TYPE] += 1
 

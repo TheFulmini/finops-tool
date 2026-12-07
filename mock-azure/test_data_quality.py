@@ -105,6 +105,44 @@ def test_guard_owning_parent_requires_a_segment_boundary():
     assert _owning_parent("", [ecom]) is None
 
 
+def test_guard_nested_name_is_not_double_prefixed():
+    """
+    FIXED: the ARM generic listing returns a nested resource's name with its
+    ancestry ("sql-prod-ecom/maindb"), and the extractor prefixed the parent
+    again, so a real tenant produced "sql-prod-ecom/sql-prod-ecom/maindb". The
+    fixture used to carry bare leaf names, which hid it. The parent is now
+    added only when the name does not already carry it.
+    """
+    from providers.azure.resources import _nested_resource_name as qualify
+
+    # the form ARM actually returns
+    assert qualify("sql-prod-ecom", "sql-prod-ecom/maindb") == "sql-prod-ecom/maindb"
+    # a bare leaf is still qualified
+    assert qualify("sql-prod-ecom", "maindb") == "sql-prod-ecom/maindb"
+    # case-insensitive, as ARM names are
+    assert qualify("SQL-Prod-Ecom", "sql-prod-ecom/maindb") == "sql-prod-ecom/maindb"
+    # a name that only starts with the parent's name is a different server
+    assert qualify("sql-prod-ecom", "sql-prod-ecom-archive/d1") == "sql-prod-ecom/d1"
+    # a nested parent (its own name already "a/b") keeps the full ancestry once
+    assert qualify("vnet1/subnet1", "vnet1/subnet1/ipconfig") == "vnet1/subnet1/ipconfig"
+
+
+def test_guard_fixture_uses_arm_nested_names():
+    """
+    GUARD: the mock tenant must return nested names the way ARM does, or the
+    end-to-end SQL tests cannot catch a double prefix. Reads the generated file
+    the harness serves, so a stale cached fixture fails here too (delete the
+    gitignored mock-azure/azure_*.json files to regenerate).
+    """
+    raw = json.loads(H.RAW_PATH.read_text(encoding="utf-8"))
+    dbs = [r for by_type in raw.values()
+           for r in by_type.get("Microsoft.Sql/servers/databases", [])]
+    assert dbs, "expected nested SQL databases in the fixture"
+    for r in dbs:
+        server = r["id"].split("/servers/")[1].split("/")[0]
+        assert r["name"] == f"{server}/{r['id'].rsplit('/', 1)[-1]}", r
+
+
 def test_guard_one_child_query_per_resource_group(monkeypatch):
     """
     GUARD: children are fetched once per resource group, not once per parent.
