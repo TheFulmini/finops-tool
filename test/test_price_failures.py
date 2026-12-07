@@ -296,8 +296,8 @@ class TestExporter:
         out = capsys.readouterr().out
         assert "lower bound" in out
         assert "73.00" in out
-        assert "2 of 3 resource(s) have NO cost estimate" in out
-        assert "UNPRICED" in out
+        assert "2 of 3 resource(s) have NO cost" in out
+        assert "NO COST: 1 row(s)" in out
 
     def test_legacy_rows_without_status_keep_their_numbers(self, tmp_path):
         out = tmp_path / "o.csv"

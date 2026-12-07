@@ -14,7 +14,29 @@
 # ============================================================
 
 from abc import ABC, abstractmethod
+from datetime import date
 from typing import List, Dict, Any
+
+
+class BillingUnavailable(Exception):
+    """
+    Raised by get_billed_costs() when billed cost data cannot be read
+    for a subscription. The caller falls back to list-price estimates.
+
+    kind is one of:
+        "permission"  - the identity may not read cost data (401/403),
+                        or the billing account hides charges from it
+        "unsupported" - the offer/agreement has no cost data (e.g.
+                        classic CSP, sponsorship) or the provider has
+                        no billing integration
+        "transient"   - throttled or a server/network error that
+                        persisted after retries; a re-run may succeed
+    """
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
 
 
 class BaseProvider(ABC):
@@ -103,3 +125,42 @@ class BaseProvider(ABC):
         (never 0) and price_status explains why.
         """
         pass
+
+    def get_billed_costs(
+        self,
+        subscription_id: str,
+        start: date,
+        end: date,
+        metric: str = "amortized",
+    ) -> Dict[str, Any]:
+        """
+        Return what was actually billed per resource for [start, end].
+
+        Not abstract: providers without a billing integration inherit
+        this default, which makes every caller fall back to estimates.
+
+        Args:
+            subscription_id: The subscription/account to query.
+            start, end:      Inclusive date range.
+            metric:          "amortized" (reservation and savings plan
+                             purchases spread over the resources that
+                             used them) or "actual" (as invoiced).
+
+        Expected return format:
+        {
+            "rows": [
+                {"resource_id": str,      # as returned by the provider
+                 "cost":        float,
+                 "currency":    str,      # billing currency, e.g. "EUR"
+                 "location":    str},     # may be ""
+                ...
+            ],
+        }
+
+        Raises:
+            BillingUnavailable: when no billed data can be read.
+        """
+        raise BillingUnavailable(
+            "unsupported",
+            f"{type(self).__name__} has no billed-cost integration",
+        )

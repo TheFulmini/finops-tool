@@ -50,12 +50,17 @@ COLUMNS = [
     "location",
     "sku",
     "size",
+    "cost",
+    "currency",
+    "cost_basis",
     "unit",
     "quantity",
     "unit_price_usd",
     "estimated_cost_usd",
     "price_status",
     "price_note",
+    "cost_note",
+    "billing_period",
     "resource_id",
     "tags",
 ]
@@ -66,8 +71,13 @@ COST_COLUMNS = ("quantity", "unit_price_usd", "estimated_cost_usd")
 # price_status values whose cost columns hold a real figure.
 COSTED_STATUSES = {"priced", "no_direct_cost"}
 
+# Cost of record (see core/billing.py): billed cost, or the list-price
+# estimate when no billed cost is available. Blank when neither exists.
+COST_OF_RECORD_COLUMN = "cost"
+
 # Free-text columns where empty is a meaningful value (no NDF).
-OPTIONAL_TEXT_COLUMNS = {"price_note", "tags"}
+OPTIONAL_TEXT_COLUMNS = {"price_note", "tags", "currency", "cost_basis",
+                         "cost_note", "billing_period"}
 TAG_COLUMN_PREFIX = "tag:"
 
 # Text columns that should show "NDF" when empty.
@@ -103,6 +113,12 @@ def export_csv(
         warn("[EXPORT] No resources to export. Output file not created.")
         return
 
+    # Every row gets a cost of record. Rows that never went through
+    # core.billing (estimate-only runs, --no-pricing) use their estimate.
+    from core.billing import ensure_cost_of_record   # avoid import cycle
+    resources = [dict(r) for r in resources]
+    ensure_cost_of_record(resources)
+
     # Build a DataFrame from the list of dicts
     df = pd.DataFrame(resources)
 
@@ -127,7 +143,7 @@ def export_csv(
             df["quantity"] = q.astype("Int64")
 
     # Round cost columns for readability. Blanks stay blank.
-    for col in ["unit_price_usd", "estimated_cost_usd"]:
+    for col in ["unit_price_usd", "estimated_cost_usd", COST_OF_RECORD_COLUMN]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce").round(4)
 
@@ -207,7 +223,7 @@ def import_csv(input_path: str) -> List[Dict[str, Any]]:
                 if is_nan or value == "nan":
                     if key in TEXT_COLUMNS:
                         row[key] = NDF
-                    elif key in COST_COLUMNS:
+                    elif key in COST_COLUMNS or key == COST_OF_RECORD_COLUMN:
                         # Blank cost in the file means "unknown" — keep it so
                         # a --no-pricing round-trip doesn't turn it into $0.
                         row[key] = None
@@ -240,6 +256,8 @@ def _apply_ndf_defaults(df: pd.DataFrame) -> None:
             df.loc[costed, col] = df.loc[costed, col].fillna(0)
         elif col in OPTIONAL_TEXT_COLUMNS or col.startswith(TAG_COLUMN_PREFIX):
             df[col] = df[col].fillna("")
+        elif col == COST_OF_RECORD_COLUMN:
+            pass                                    # blank = unknown, never 0
         else:
             # Replace NaN with 0 for other (numeric) columns
             df[col] = df[col].fillna(0)
@@ -276,61 +294,93 @@ def _fill_missing_columns(df: pd.DataFrame) -> None:
         df[col] = default
         # New optional columns are absent from every pre-existing CSV;
         # don't warn about those.
-        if col not in OPTIONAL_TEXT_COLUMNS and col not in {"price_status", "resource_id"}:
+        if (col not in OPTIONAL_TEXT_COLUMNS and col != COST_OF_RECORD_COLUMN
+                and col not in {"price_status", "resource_id"}):
             warn(f"  [IMPORT] Missing column '{col}' added with default: {default}")
+
+
+def primary_currency(df: pd.DataFrame) -> Optional[str]:
+    """
+    The currency most of the cost of record is in (billing currency when
+    billed data was read, else USD). None when nothing has a cost.
+    """
+    if COST_OF_RECORD_COLUMN not in df.columns or "currency" not in df.columns:
+        return None
+    costs = pd.to_numeric(df[COST_OF_RECORD_COLUMN], errors="coerce")
+    cur   = df["currency"].where(costs.notna()).replace("", pd.NA).dropna()
+    if cur.empty:
+        return None
+    return str(cur.value_counts().index[0])
 
 
 def _print_summary(df: pd.DataFrame) -> None:
     """
     Print a colour-coded cost summary to the terminal after export.
-    Unpriced rows are counted and called out, and the total is labelled
-    a lower bound whenever any exist — they are never summed as $0.
+
+    Totals use the cost of record (billed where available, list-price
+    estimate otherwise), in one currency at a time: billed EUR and
+    estimated USD are never added together. Rows with no cost are counted
+    and called out, never summed as 0.
     """
     divider = "─" * 57
 
-    highlight(f"\n{divider}")
-    highlight(f"  COST SUMMARY — Estimated Monthly (USD)")
-    highlight(divider)
-
-    if "estimated_cost_usd" not in df.columns:
+    if COST_OF_RECORD_COLUMN not in df.columns:
+        highlight(f"\n{divider}")
         warn("  No pricing data available.")
         highlight(divider + "\n")
         return
 
-    costs    = pd.to_numeric(df["estimated_cost_usd"], errors="coerce")
-    costed   = _costed_mask(df) & costs.notna()
-    unpriced = ~costed
-    total    = costs[costed].sum()
-    n_unpriced = int(unpriced.sum())
+    costs    = pd.to_numeric(df[COST_OF_RECORD_COLUMN], errors="coerce")
+    currency = df["currency"].fillna("").astype(str) if "currency" in df.columns \
+        else pd.Series("USD", index=df.index)
+    basis    = df["cost_basis"].fillna("").astype(str) if "cost_basis" in df.columns \
+        else pd.Series("", index=df.index)
+    primary  = primary_currency(df) or "USD"
 
-    label = "Total (priced rows only — lower bound)" if n_unpriced else "Total"
-    highlight(f"\n  {label}:  ${total:>12,.2f}\n")
+    in_total = costs.notna() & (currency == primary)
+    no_cost  = costs.isna()
+    other    = costs.notna() & (currency != primary)
+    total    = costs[in_total].sum()
+
+    billed_n = int((in_total & basis.isin(["amortized", "actual"])).sum())
+    est_n    = int((in_total & (basis == "list_estimate")).sum())
+
+    highlight(f"\n{divider}")
+    highlight(f"  COST SUMMARY — {primary}")
+    highlight(divider)
+
+    lower_bound = bool(no_cost.any() or other.any())
+    label = "Total (rows with a cost only — lower bound)" if lower_bound else "Total"
+    highlight(f"\n  {label}:  {total:>14,.2f} {primary}")
+    info(f"    from billed cost:         {billed_n} row(s)")
+    info(f"    from list-price estimate: {est_n} row(s)")
+    if billed_n and est_n:
+        warn("    Billed and estimated figures are mixed in this total; "
+             "filter cost_basis to separate them.")
 
     df_copy = df.copy()
-    df_copy["_cost"]     = costs.where(costed)
-    df_copy["_unpriced"] = unpriced
+    df_copy["_cost"]    = costs.where(in_total)
+    df_copy["_no_cost"] = ~in_total
 
-    # Breakdown by resource type (case-insensitive so one service is one line)
     if "resource_type" in df.columns:
-        info("  By resource type:")
+        info("\n  By resource type:")
         df_copy["_type"] = df_copy["resource_type"].astype(str).str.lower()
         display = df_copy.groupby("_type")["resource_type"].first()
         by_type = (
             df_copy.groupby("_type")
-            .agg(cost=("_cost", "sum"), unpriced=("_unpriced", "sum"), n=("_cost", "size"))
+            .agg(cost=("_cost", "sum"), missing=("_no_cost", "sum"), n=("_cost", "size"))
             .sort_values("cost", ascending=False)
         )
         for key, r in by_type.iterrows():
             rtype    = display[key]
-            cost_str = f"${r['cost']:>10,.2f}"
-            if r["unpriced"] == r["n"]:
-                warn(f"    {rtype:<50} {'—':>11}  (UNPRICED: {int(r['n'])} row(s))")
-            elif r["unpriced"]:
-                warn(f"    {rtype:<50} {cost_str}  (+{int(r['unpriced'])} unpriced row(s))")
+            cost_str = f"{r['cost']:>12,.2f}"
+            if r["missing"] == r["n"]:
+                warn(f"    {rtype:<50} {'—':>12}  (NO COST: {int(r['n'])} row(s))")
+            elif r["missing"]:
+                warn(f"    {rtype:<50} {cost_str}  (+{int(r['missing'])} row(s) without a cost)")
             else:
                 info(f"    {rtype:<50} {cost_str}")
 
-    # Breakdown by subscription (only if more than one)
     if "subscription_name" in df.columns:
         valid_subs = df["subscription_name"].replace(NDF, pd.NA).dropna()
         if valid_subs.nunique() > 1:
@@ -341,15 +391,21 @@ def _print_summary(df: pd.DataFrame) -> None:
                 .sort_values(ascending=False)
             )
             for sub, cost in by_sub.items():
-                info(f"    {sub:<50} ${cost:>10,.2f}")
+                info(f"    {sub:<50} {cost:>12,.2f}")
 
-    if n_unpriced:
-        warn(f"\n  {n_unpriced} of {len(df)} resource(s) have NO cost estimate "
-             f"and are excluded from the total above.")
+    if other.any():
+        warn(f"\n  {int(other.sum())} row(s) are in another currency and are not "
+             f"in the total above:")
+        for cur, amount in costs[other].groupby(currency[other]).sum().items():
+            warn(f"    {cur or '?':<8} {amount:>14,.2f}")
+
+    if no_cost.any():
+        warn(f"\n  {int(no_cost.sum())} of {len(df)} resource(s) have NO cost "
+             f"(no billed cost and no estimate) and are excluded from the total.")
         if "price_status" in df.columns:
-            for status, n in df.loc[unpriced, "price_status"].value_counts().items():
+            for status, n in df.loc[no_cost, "price_status"].value_counts().items():
                 warn(f"    {status:<20} {n}")
-        warn("  Filter the price_status column in the CSV to see them.")
+        warn("  Filter cost_basis = none in the CSV to see them.")
 
     highlight(f"\n{divider}\n")
 
