@@ -154,8 +154,52 @@ def _style_data_cell(cell, value, row_even: bool = True,
         cell.number_format = number_format
 
 
+def _prepare_costs(df: pd.DataFrame) -> None:
+    """
+    Pick the figure every sheet charts, once, in place:
+
+      df["_dash_cost"]          cost of record (billed, else list-price
+                                estimate) in the primary currency;
+                                NaN when unknown or in another currency
+      df.attrs["currency"]      e.g. "EUR"
+      df.attrs["money_format"]  Excel number format for that currency
+      df.attrs["has_cost_col"]  False for CSVs from before core.billing
+
+    CSVs written before the `cost` column existed fall back to
+    estimated_cost_usd, so old files render exactly as before.
+    """
+    from core.exporter import primary_currency, COSTED_STATUSES
+    if "cost" in df.columns and "cost_basis" in df.columns:
+        ccy   = primary_currency(df) or "USD"
+        costs = pd.to_numeric(df["cost"], errors="coerce")
+        cur   = df["currency"].fillna("") if "currency" in df.columns else ccy
+        df["_dash_cost"] = costs.where(cur == ccy)
+        df.attrs["has_cost_col"] = True
+    else:
+        ccy = "USD"
+        df["_dash_cost"] = pd.to_numeric(df["estimated_cost_usd"], errors="coerce")
+        df.attrs["has_cost_col"] = False
+        if "price_status" in df.columns:
+            status = df["price_status"].fillna("NDF")
+            known  = status.isin(list(COSTED_STATUSES) + ["", "NDF"])
+            df.loc[~known, "_dash_cost"] = float("nan")
+    df.attrs["currency"]     = ccy
+    df.attrs["money_format"] = ("$#,##0.00" if ccy == "USD"
+                                else f'#,##0.00 "{ccy}"')
+
+
+def _money(df: pd.DataFrame) -> str:
+    return df.attrs.get("money_format", "$#,##0.00")
+
+
+def _ccy(df: pd.DataFrame) -> str:
+    return df.attrs.get("currency", "USD")
+
+
 def _unpriced_mask(df: pd.DataFrame) -> pd.Series:
-    """True for rows that have no cost estimate (see exporter.COSTED_STATUSES)."""
+    """True for rows with no cost in the dashboard's currency."""
+    if "_dash_cost" in df.columns:
+        return df["_dash_cost"].isna()
     if "price_status" not in df.columns:
         return pd.Series(False, index=df.index)
     status = df["price_status"].fillna("NDF")
@@ -208,16 +252,20 @@ def _build_summary_sheet(ws, df: pd.DataFrame, source_file: str) -> None:
     ws.row_dimensions[4].height = 18
     ws.row_dimensions[5].height = 36
 
-    costs       = pd.to_numeric(df["estimated_cost_usd"], errors="coerce").fillna(0)
+    if "_dash_cost" not in df.columns:
+        _prepare_costs(df)
+    costs       = df["_dash_cost"].fillna(0)
     total_cost  = costs.sum()
+    money, ccy  = _money(df), _ccy(df)
     n_resources = len(df)
     n_subs      = df["subscription_name"].nunique()
     n_unpriced  = int(_unpriced_mask(df).sum())
 
-    cost_label = ("Est. Monthly Cost (priced only)" if n_unpriced
-                  else "Total Est. Monthly Cost (USD)")
+    noun = "Monthly Cost" if df.attrs.get("has_cost_col") else "Est. Monthly Cost"
+    cost_label = (f"{noun} ({ccy}, rows with a cost only)" if n_unpriced
+                  else f"Total {noun} ({ccy})")
     kpis = [
-        (cost_label,                      f"${total_cost:,.2f}", "$#,##0.00"),
+        (cost_label,                      total_cost,            money),
         ("Total Resources",               n_resources,           "#,##0"),
         ("Subscriptions",                 n_subs,                "#,##0"),
         ("Unpriced Resources",            n_unpriced,            "#,##0"),
@@ -237,7 +285,7 @@ def _build_summary_sheet(ws, df: pd.DataFrame, source_file: str) -> None:
     ws.merge_cells("B7:E7")
     _style_subheader_cell(ws["B7"], "  Cost by Resource Type")
 
-    type_headers = ["Resource Type", "Resources", "Est. Cost (USD)", "% of Total"]
+    type_headers = ["Resource Type", "Resources", f"Cost ({ccy})", "% of Total"]
     for col_idx, hdr in enumerate(type_headers, start=2):
         _style_header_cell(ws.cell(row=8, column=col_idx), hdr, font_size=10)
 
@@ -258,7 +306,7 @@ def _build_summary_sheet(ws, df: pd.DataFrame, source_file: str) -> None:
 
         _style_data_cell(ws.cell(r, 2), rtype,           even)
         _style_data_cell(ws.cell(r, 3), int(row["resources"]), even, "#,##0")
-        _style_data_cell(ws.cell(r, 4), row["cost"],     even, "$#,##0.00")
+        _style_data_cell(ws.cell(r, 4), row["cost"],     even, money)
         _style_data_cell(ws.cell(r, 5), pct / 100,       even, "0.0%")
 
     # Total row
@@ -274,15 +322,15 @@ def _build_summary_sheet(ws, df: pd.DataFrame, source_file: str) -> None:
     ws.cell(total_r, 3).value          = n_resources
     ws.cell(total_r, 3).number_format  = "#,##0"
     ws.cell(total_r, 4).value          = total_cost
-    ws.cell(total_r, 4).number_format  = "$#,##0.00"
+    ws.cell(total_r, 4).number_format  = money
     ws.cell(total_r, 5).value          = 1.0
     ws.cell(total_r, 5).number_format  = "0.0%"
 
     # ── Bar chart: cost by resource type ───────────────────
     bar = BarChart()
     bar.type         = "col"
-    bar.title        = "Estimated Monthly Cost by Resource Type (USD)"
-    bar.y_axis.title = "USD"
+    bar.title        = f"Monthly Cost by Resource Type ({ccy})"
+    bar.y_axis.title = ccy
     bar.x_axis.title = "Resource Type"
     bar.style        = 10
     bar.width        = 22
@@ -310,7 +358,7 @@ def _build_summary_sheet(ws, df: pd.DataFrame, source_file: str) -> None:
     ws.merge_cells(f"B{sub_start_row}:E{sub_start_row}")
     _style_subheader_cell(ws[f"B{sub_start_row}"], "  Cost by Subscription")
 
-    sub_headers = ["Subscription", "Resources", "Est. Cost (USD)", "% of Total"]
+    sub_headers = ["Subscription", "Resources", f"Cost ({ccy})", "% of Total"]
     for col_idx, hdr in enumerate(sub_headers, start=2):
         _style_header_cell(ws.cell(sub_start_row + 1, col_idx), hdr, font_size=10)
 
@@ -328,7 +376,7 @@ def _build_summary_sheet(ws, df: pd.DataFrame, source_file: str) -> None:
 
         _style_data_cell(ws.cell(r, 2), row["subscription_name"], even)
         _style_data_cell(ws.cell(r, 3), int(row["resources"]),    even, "#,##0")
-        _style_data_cell(ws.cell(r, 4), row["cost"],              even, "$#,##0.00")
+        _style_data_cell(ws.cell(r, 4), row["cost"],              even, money)
         _style_data_cell(ws.cell(r, 5), pct / 100,                even, "0.0%")
 
     # Total row for subscriptions
@@ -343,7 +391,7 @@ def _build_summary_sheet(ws, df: pd.DataFrame, source_file: str) -> None:
     ws.cell(sub_total_r, 3).value         = n_resources
     ws.cell(sub_total_r, 3).number_format = "#,##0"
     ws.cell(sub_total_r, 4).value         = total_cost
-    ws.cell(sub_total_r, 4).number_format = "$#,##0.00"
+    ws.cell(sub_total_r, 4).number_format = money
     ws.cell(sub_total_r, 5).value         = 1.0
     ws.cell(sub_total_r, 5).number_format = "0.0%"
 
@@ -391,12 +439,15 @@ def _build_location_sheet(ws, df: pd.DataFrame) -> None:
     c.alignment = Alignment(horizontal="center", vertical="center")
 
     # Headers
-    headers = ["Location", "Resources", "Est. Cost (USD)", "% of Total"]
+    if "_dash_cost" not in df.columns:
+        _prepare_costs(df)
+    money, ccy = _money(df), _ccy(df)
+    headers = ["Location", "Resources", f"Cost ({ccy})", "% of Total"]
     for col_idx, hdr in enumerate(headers, start=2):
         _style_header_cell(ws.cell(3, col_idx), hdr, font_size=10)
 
     # Data
-    costs = pd.to_numeric(df["estimated_cost_usd"], errors="coerce").fillna(0)
+    costs = df["_dash_cost"].fillna(0)
     df_copy         = df.copy()
     df_copy["_cost"] = costs
     total_cost      = costs.sum()
@@ -415,7 +466,7 @@ def _build_location_sheet(ws, df: pd.DataFrame) -> None:
 
         _style_data_cell(ws.cell(r, 2), row["location"],        even)
         _style_data_cell(ws.cell(r, 3), int(row["resources"]), even, "#,##0")
-        _style_data_cell(ws.cell(r, 4), row["cost"],           even, "$#,##0.00")
+        _style_data_cell(ws.cell(r, 4), row["cost"],           even, money)
         _style_data_cell(ws.cell(r, 5), pct / 100,             even, "0.0%")
 
     # Total row
@@ -429,16 +480,16 @@ def _build_location_sheet(ws, df: pd.DataFrame) -> None:
     ws.cell(total_r, 3).value         = len(df)
     ws.cell(total_r, 3).number_format = "#,##0"
     ws.cell(total_r, 4).value         = total_cost
-    ws.cell(total_r, 4).number_format = "$#,##0.00"
+    ws.cell(total_r, 4).number_format = money
     ws.cell(total_r, 5).value         = 1.0
     ws.cell(total_r, 5).number_format = "0.0%"
 
     # Bar chart: cost by location
     bar = BarChart()
     bar.type         = "bar"   # Horizontal bars — better for location names
-    bar.title        = "Estimated Monthly Cost by Region (USD)"
+    bar.title        = f"Monthly Cost by Region ({ccy})"
     bar.y_axis.title = "Region"
-    bar.x_axis.title = "USD"
+    bar.x_axis.title = ccy
     bar.style        = 10
     bar.width        = 20
     bar.height       = 14
@@ -479,14 +530,26 @@ def _build_raw_data_sheet(ws, df: pd.DataFrame) -> None:
         ("Location",               "location",           14, None),
         ("SKU",                    "sku",                14, None),
         ("Size",                   "size",               18, None),
+        ("Cost",                   "cost",               14, "#,##0.00"),
+        ("Currency",               "currency",           10, None),
+        ("Cost Basis",             "cost_basis",         14, None),
         ("Unit",                   "unit",               24, None),
         ("Quantity",               "quantity",           10, "#,##0.00"),
         ("Unit Price (USD)",       "unit_price_usd",     14, "$#,##0.0000"),
         ("Est. Monthly Cost (USD)","estimated_cost_usd", 18, "$#,##0.00"),
         ("Price Status",           "price_status",       16, None),
         ("Price Note",             "price_note",         36, None),
+        ("Cost Note",              "cost_note",          36, None),
+        ("Billing Period",         "billing_period",     22, None),
         ("Resource ID",            "resource_id",        48, None),
     ]
+
+    if "_dash_cost" not in df.columns:
+        _prepare_costs(df)
+    if not df.attrs.get("has_cost_col"):
+        # Old CSV: keep the original column set.
+        columns = [c for c in columns if c[1] not in
+                   ("cost", "currency", "cost_basis", "cost_note", "billing_period")]
 
     # Set column widths and header row
     ws.row_dimensions[1].height = 22
@@ -495,7 +558,7 @@ def _build_raw_data_sheet(ws, df: pd.DataFrame) -> None:
         _style_header_cell(ws.cell(1, col_idx), hdr, font_size=10)
 
     # Data rows
-    costs = pd.to_numeric(df["estimated_cost_usd"], errors="coerce").fillna(0)
+    costs = df["_dash_cost"].fillna(0)
 
     unpriced = _unpriced_mask(df)
 
@@ -513,7 +576,8 @@ def _build_raw_data_sheet(ws, df: pd.DataFrame) -> None:
             # Unpriced rows: highlight the blank cost and the status so
             # they read as "unknown", not as a cheap resource.
             if unpriced.iloc[row_idx - 2] and key in (
-                    "estimated_cost_usd", "unit_price_usd", "price_status"):
+                    "estimated_cost_usd", "unit_price_usd", "price_status",
+                    "cost", "cost_basis"):
                 is_ndf = True
 
             # Convert numeric strings back to floats for numeric columns
@@ -593,6 +657,7 @@ def generate(input_csv: str, output_xlsx: str) -> None:
         return
 
     info(f"[DASHBOARD] Loaded {len(df)} rows.")
+    _prepare_costs(df)
     info(f"[DASHBOARD] Building workbook...")
 
     wb = Workbook()

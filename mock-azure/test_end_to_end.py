@@ -95,6 +95,9 @@ def test_confirmed_end_to_end_unpriced_estate_share(run_cli, tmp_path, monkeypat
     assert not [r for r in rows if _cost(r) == 0 and r["price_status"] != "no_direct_cost"], \
         "a row without a real price was written as $0"
     assert len(unsupported) >= 100, "expected the unpriced types to dominate"
+    # The offline provider has no billing data, so the cost of record is
+    # the estimate where there is one, and blank ("none") where there isn't.
+    assert all(r["cost_basis"] == "none" and r["cost"] == "" for r in unknown)
 
 
 def test_guard_end_to_end_sql_rows_are_not_fabricated(run_cli, tmp_path, monkeypatch):
@@ -186,6 +189,8 @@ def test_confirmed_assumption_vs_measured_ratio(run_cli, tmp_path, monkeypatch):
     assert vm_qty <= {"730", ""}, vm_qty      # blank only where pricing failed
     assert {r["quantity"] for r in rows if r["resource_type"] ==
             "Microsoft.Storage/storageAccounts"} <= {"100", "730", ""}
+    # Billed cost needs Cost Management; offline, every row falls back.
+    assert {r["cost_basis"] for r in rows} <= {"list_estimate", "none"}
 
 
 def test_confirmed_tags_collected_but_never_exported(run_cli, tmp_path, monkeypatch):
