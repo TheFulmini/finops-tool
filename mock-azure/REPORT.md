@@ -318,6 +318,30 @@ Independently confirmed with tooling, not just this suite:
 
 ## 5. Data-quality findings
 
+### 5.0 BLOCKER — every live VM was priced at $0.00 — **FIXED**
+
+`_safe_size()` looked for `resource.properties.hardware_profile`, but the SDK
+deserialises `GenericResource.properties` as a plain **dict** (`{"hardwareProfile":
+{"vmSize": ...}}`), so `hasattr` was always false. Worse, `resources.list()` does not
+return `properties` at all: its `$expand` accepts only `createdTime`, `changedTime` and
+`provisioningState`. Every VM extracted from a real tenant therefore had no size, and
+`_price_virtual_machine()` returned $0 for the single biggest cost driver, silently.
+
+This harness hid it: the fake list API returned an object with `.hardware_profile`, a
+shape real Azure never sends. Re-running the old code against a corrected fake fails
+`test_confirmed_size_field_conflates_size_and_tier` because VMs come back with no size.
+
+Fix: VM sizes are read from the Compute API (`virtual_machines.list_all()`, one paged
+call per subscription, Reader is enough) and joined on the lower-cased resource ID.
+`_safe_size()` now reads the real dict shape. Any VM still left without a size is named
+in a warning instead of quietly costing $0. The fake list API now returns
+`properties=None`, and a `FakeComputeManagementClient` serves the sizes. Guards:
+`test_guard_list_api_shape_has_no_vm_properties`, `test_guard_live_vms_get_their_real_size`,
+`test_guard_live_extraction_prices_vms_above_zero`.
+
+Not covered: VM Scale Sets (still commented out in `resources.yaml`) would need
+`virtual_machine_scale_sets.list_all()` and the instance count.
+
 ### 5.1 HIGH — nested SQL resources were duplicated *and* mis-attributed — **FIXED**
 
 `_list_nested_resources()` enumerated children with a **resource-group-scoped** query

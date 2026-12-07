@@ -9,6 +9,14 @@
 #   - Identity fields  (subscription, resource group, name, type, location)
 #   - Sizing fields    (SKU name, SKU tier, VM size) where available
 #
+# Note on VM sizes:
+#   The generic resources list API returns identity, SKU and tags
+#   only: it never returns `properties` (its $expand accepts just
+#   createdTime, changedTime and provisioningState). A VM's size
+#   lives in properties.hardwareProfile.vmSize, so we read it from
+#   the Compute API (virtual_machines.list_all) and join on the
+#   resource ID. Without this every VM is priced at $0.
+#
 # Note on nested resource types:
 #   Types like Microsoft.Sql/servers/databases have two segments
 #   after the namespace (servers AND databases). The generic
@@ -18,11 +26,15 @@
 
 from typing import List, Dict, Any
 
+from azure.mgmt.compute import ComputeManagementClient
 from azure.mgmt.resource.resources import ResourceManagementClient
 from azure.mgmt.subscription import SubscriptionClient
 from azure.core.exceptions import HttpResponseError
 
 from core.console import header, success, warn, info, dim
+
+
+VM_TYPE = "Microsoft.Compute/virtualMachines"
 
 
 # ── Helpers ────────────────────────────────────────────────
@@ -56,17 +68,56 @@ def _safe_sku(resource) -> tuple:
 
 def _safe_size(resource) -> str:
     """
-    Extract VM size from the properties bag, if present.
-    Only Microsoft.Compute/virtualMachines exposes this field.
-    Returns empty string for all other resource types.
+    Extract a VM size from a resource's `properties`, if it carries one.
+
+    The SDK deserialises GenericResource.properties as a plain dict in the
+    raw ARM camelCase shape, i.e. {"hardwareProfile": {"vmSize": "..."}}.
+    Compute SDK models expose an object with `.hardware_profile.vm_size`
+    instead. Both shapes are accepted.
+
+    Note: resources.list() never populates `properties`, so for listed VMs
+    this returns "" and the size comes from _list_vm_sizes() instead.
+    Returns "" for anything without a hardware profile.
     """
+    props = getattr(resource, "properties", None)
+    if not props:
+        return ""
+
+    if isinstance(props, dict):
+        hw = props.get("hardwareProfile") or props.get("hardware_profile")
+        if isinstance(hw, dict):
+            return hw.get("vmSize") or hw.get("vm_size") or ""
+        return ""
+
+    hw = getattr(props, "hardware_profile", None)
+    size = getattr(hw, "vm_size", None) if hw is not None else None
+    return size if isinstance(size, str) else ""
+
+
+def _list_vm_sizes(credential, subscription_id: str) -> Dict[str, str]:
+    """
+    Return {lower-cased VM resource ID: VM size} for every VM in a subscription.
+
+    Uses the Compute API's virtual_machines.list_all(), one paged call per
+    subscription, because the generic resource list does not return VM
+    properties. Needs only Reader on the subscription.
+
+    On failure it warns and returns {}: the VMs are still listed, but with
+    no size, and get_resources() reports how many could not be sized.
+    """
+    sizes: Dict[str, str] = {}
     try:
-        # properties is an AdditionalProperties dict — not all types have it
-        if resource.properties and hasattr(resource.properties, "hardware_profile"):
-            return resource.properties.hardware_profile.vm_size or ""
-    except Exception:
-        pass
-    return ""
+        compute = ComputeManagementClient(credential, subscription_id)
+        for vm in compute.virtual_machines.list_all():
+            hw = getattr(vm, "hardware_profile", None)
+            size = getattr(hw, "vm_size", None) if hw is not None else None
+            # vm_size is a str; older SDKs typed it as a str-Enum
+            size = getattr(size, "value", size)
+            if vm.id and size:
+                sizes[vm.id.lower()] = str(size)
+    except HttpResponseError as e:
+        warn(f"  [WARN] Could not read VM sizes from the Compute API: {e.message}")
+    return sizes
 
 
 def _parse_resource_group(resource_id: str) -> str:
@@ -131,6 +182,7 @@ def _list_top_level_resources(
     subscription_id: str,
     subscription_name: str,
     resource_type: str,
+    vm_sizes: Dict[str, str] | None = None,
 ) -> List[Dict[str, Any]]:
     """
     List resources of a single top-level type within a subscription.
@@ -146,11 +198,15 @@ def _list_top_level_resources(
         subscription_id:   Current subscription ID.
         subscription_name: Human-readable subscription name.
         resource_type:     e.g. "Microsoft.Compute/virtualMachines"
+        vm_sizes:          {lower-cased resource ID: VM size} from
+                           _list_vm_sizes(), used because the list API
+                           does not return VM properties.
 
     Returns:
         List of normalised resource dicts.
     """
     results = []
+    vm_sizes = vm_sizes or {}
 
     # OData filter narrows results server-side — faster than filtering locally
     filter_expr = f"resourceType eq '{resource_type}'"
@@ -158,7 +214,7 @@ def _list_top_level_resources(
     try:
         for resource in client.resources.list(filter=filter_expr, expand="createdTime,changedTime,provisioningState"):
             sku_name, sku_tier = _safe_sku(resource)
-            size = _safe_size(resource)
+            size = _safe_size(resource) or vm_sizes.get((resource.id or "").lower(), "")
             rg   = _parse_resource_group(resource.id)
 
             results.append({
@@ -350,8 +406,16 @@ def get_resources(
         if _is_nested_type(rtype):
             # e.g. Microsoft.Sql/servers/databases
             found = _list_nested_resources(client, sub_id, sub_name, rtype)
+        elif rtype.lower() == VM_TYPE.lower():
+            # The list API omits VM properties, so sizes come from Compute
+            vm_sizes = _list_vm_sizes(credential, sub_id)
+            found = _list_top_level_resources(client, sub_id, sub_name, rtype, vm_sizes)
+            unsized = [r["resource_name"] for r in found if not r["size"]]
+            if unsized:
+                warn(f"     [WARN] {len(unsized)} VM(s) have no size and will be priced at $0: "
+                     + ", ".join(unsized[:5]) + (" ..." if len(unsized) > 5 else ""))
         else:
-            # e.g. Microsoft.Compute/virtualMachines
+            # e.g. Microsoft.Storage/storageAccounts
             found = _list_top_level_resources(client, sub_id, sub_name, rtype)
 
         success(f"     Found: {len(found)}")

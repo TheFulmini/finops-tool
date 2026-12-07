@@ -166,6 +166,48 @@ def test_guard_top_level_counts_match_source(monkeypatch):
         assert len(rows) == len(raw[SUB_A][rtype]), rtype
 
 
+def test_guard_list_api_shape_has_no_vm_properties():
+    """GUARD: the fake list API matches real Azure and returns no `properties`.
+
+    The earlier fake returned a `.hardware_profile` object, so the tool looked
+    as if it could size VMs from the list call. Real Azure cannot.
+    """
+    client = H.FakeResourceManagementClient(None, SUB_A)
+    vms = client.resources.list(filter="resourceType eq 'Microsoft.Compute/virtualMachines'")
+    assert vms and all(v.properties is None for v in vms)
+
+
+def test_guard_live_vms_get_their_real_size(monkeypatch):
+    """GUARD: every extracted VM carries the size recorded in the ARM payload,
+    joined from the Compute API on resource ID."""
+    import providers.azure.resources as az_res
+    monkeypatch.setattr(az_res, "ResourceManagementClient", H.FakeResourceManagementClient)
+    raw = json.loads(H.RAW_PATH.read_text(encoding="utf-8"))
+
+    for sub in raw:
+        expected = {r["name"]: (r.get("properties") or {}).get("hardwareProfile", {}).get("vmSize") or ""
+                    for r in raw[sub].get("Microsoft.Compute/virtualMachines", [])}
+        if not expected:
+            continue
+        rows = az_res.get_resources(object(), {"id": sub, "name": "S"},
+                                    ["Microsoft.Compute/virtualMachines"])
+        assert {r["resource_name"]: r["size"] for r in rows} == expected, sub
+
+
+def test_guard_live_extraction_prices_vms_above_zero(monkeypatch):
+    """GUARD (the $0-VM regression): extract VMs the live way, then price them.
+    Every VM whose size has a retail price must come out above $0."""
+    import providers.azure.resources as az_res
+    import providers.azure.pricing as az_price
+    H.install(monkeypatch)
+
+    rows = az_res.get_resources(object(), {"id": SUB_A, "name": "Prod"},
+                                ["Microsoft.Compute/virtualMachines"])
+    assert rows and all(r["size"] for r in rows)
+    costs = [az_price.get_price(r)["estimated_cost_usd"] for r in rows]
+    assert all(c > 0 for c in costs), costs
+
+
 def test_confirmed_resource_group_lost_when_id_unparseable(monkeypatch, capsys):
     """
     DEFECT: an ID without the /resourceGroups/ segment yields an empty
