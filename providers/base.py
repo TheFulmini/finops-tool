@@ -70,6 +70,8 @@ class BaseProvider(ABC):
                 "location":          str,
                 "sku":               str,   # SKU/tier if available
                 "size":              str,   # VM size, storage tier, etc.
+                "resource_id":       str,   # full provider resource ID
+                "tags":              str,   # JSON object of tags, "{}" if none
             },
             ...
         ]
@@ -93,7 +95,11 @@ class BaseProvider(ABC):
             "quantity":           float, # estimated quantity consumed
             "unit_price_usd":     float, # retail price per unit
             "estimated_cost_usd": float, # unit_price * quantity
+            "price_status":       str,   # "priced", "no_direct_cost", or
+                                         # why it is unpriced
+            "price_note":         str,   # human-readable reason
         }
-        Returns a dict with zero/None values if pricing is unavailable.
+        When the price is unknown, the three numeric fields are None
+        (never 0) and price_status explains why.
         """
         pass

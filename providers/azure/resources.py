@@ -24,6 +24,7 @@
 #   and use a dedicated sub-resource query instead.
 # ============================================================
 
+import json
 from typing import List, Dict, Any
 
 from azure.mgmt.compute import ComputeManagementClient
@@ -118,6 +119,18 @@ def _list_vm_sizes(credential, subscription_id: str) -> Dict[str, str]:
     except HttpResponseError as e:
         warn(f"  [WARN] Could not read VM sizes from the Compute API: {e.message}")
     return sizes
+
+
+def _tags_json(resource) -> str:
+    """
+    Serialise a resource's tags as compact JSON with sorted keys, so the
+    CSV keeps every tag for showback/chargeback. Untagged → "{}".
+    """
+    tags = getattr(resource, "tags", None) or {}
+    if not isinstance(tags, dict):
+        return "{}"
+    return json.dumps({str(k): "" if v is None else str(v) for k, v in tags.items()},
+                      sort_keys=True, ensure_ascii=False)
 
 
 def _parse_resource_group(resource_id: str) -> str:
@@ -226,6 +239,8 @@ def _list_top_level_resources(
                 "location":          resource.location or "",
                 "sku":               sku_name,
                 "size":              size or sku_tier,  # fallback to SKU tier
+                "resource_id":       resource.id or "",
+                "tags":              _tags_json(resource),
             })
 
     except HttpResponseError as e:
@@ -380,6 +395,8 @@ def _list_nested_resources(
                 "location":          child.location or owner.location or "",
                 "sku":               sku_name,
                 "size":              sku_tier,
+                "resource_id":       child.id or "",
+                "tags":              _tags_json(child),
             })
 
     return results

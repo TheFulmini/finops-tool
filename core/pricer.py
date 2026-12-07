@@ -18,6 +18,44 @@ from providers.base import BaseProvider
 from core.console import header, success, warn, error, info, dim
 
 
+# Statuses whose cost columns hold a real number. Anything else is
+# "we don't know" and its cost cells stay blank (None), never 0.
+COSTED_STATUSES = {"priced", "no_direct_cost"}
+
+PRICE_FIELDS = ("unit", "quantity", "unit_price_usd", "estimated_cost_usd",
+                "price_status", "price_note")
+
+
+def _normalise(price_data: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Turn whatever the provider returned into the canonical price fields.
+
+    Providers that predate price_status (or test doubles) return only the
+    four numeric fields: a numeric estimated_cost_usd is treated as priced,
+    a missing/None one as unpriced.
+    """
+    status = price_data.get("price_status")
+    cost   = price_data.get("estimated_cost_usd")
+    if not status:
+        status = "priced" if isinstance(cost, (int, float)) else "no_price_found"
+
+    out = {
+        "unit":               price_data.get("unit") or "NDF",
+        "quantity":           price_data.get("quantity"),
+        "unit_price_usd":     price_data.get("unit_price_usd"),
+        "estimated_cost_usd": cost,
+        "price_status":       status,
+        "price_note":         price_data.get("price_note") or "",
+    }
+    if status not in COSTED_STATUSES:
+        out["quantity"] = out["unit_price_usd"] = out["estimated_cost_usd"] = None
+    else:
+        for k in ("quantity", "unit_price_usd", "estimated_cost_usd"):
+            if out[k] is None:
+                out[k] = 0
+    return out
+
+
 def enrich(
     resources: List[Dict[str, Any]],
     provider: BaseProvider,
@@ -26,8 +64,11 @@ def enrich(
     Add pricing columns to each resource dict.
 
     For each resource, calls provider.get_price() and creates a new enriched
-    dict with pricing data. Missing or failed pricing lookups are filled with
-    safe zero values. Returns a new list; does not modify input in-place.
+    dict with pricing data. Returns a new list; does not modify input in-place.
+
+    Unpriced rows (unsupported type, failed lookup, no matching price…) keep
+    their cost fields as None so they are exported as blank cells and can't
+    be mistaken for $0. price_status says which case applies.
 
     Args:
         resources: List of resource dicts from extractor or CSV import.
@@ -36,16 +77,19 @@ def enrich(
                    provider instance is still needed for dispatch.
 
     Returns:
-        A new list of dicts, each containing original keys plus pricing keys:
+        A new list of dicts, each containing original keys plus:
             unit               — e.g. "1 Hour", "1 GB/Month"
             quantity           — estimated units consumed per month
             unit_price_usd     — retail price per unit in USD
             estimated_cost_usd — unit_price * quantity
+            price_status       — priced / no_direct_cost / unsupported_type /
+                                 missing_input / no_price_found /
+                                 lookup_failed / invalid_price / error
+            price_note         — human-readable reason when not priced
     """
-    total   = len(resources)
-    priced  = 0
-    skipped = 0
+    total = len(resources)
     enriched_resources = []
+    status_counts: Dict[str, int] = {}
 
     header(f"[PRICER] Enriching {total} resource(s) with pricing data...")
 
@@ -58,31 +102,25 @@ def enrich(
             dim(f"  [{i}/{total}] {rname} ({rtype})")
 
         try:
-            price_data = provider.get_price(resource)
-
-            # Create a new dict with original data + pricing fields.
-            # This avoids modifying the input and prevents race conditions.
-            enriched = resource.copy()
-            enriched["unit"]               = price_data.get("unit", "NDF") or "NDF"
-            enriched["quantity"]           = price_data.get("quantity", 0)
-            enriched["unit_price_usd"]     = price_data.get("unit_price_usd", 0.0)
-            enriched["estimated_cost_usd"] = price_data.get("estimated_cost_usd", 0.0)
-
-            enriched_resources.append(enriched)
-            priced += 1
-
+            price = _normalise(provider.get_price(resource) or {})
         except Exception as e:
             # Never let a single pricing failure stop the whole run.
-            # Log the error and mark pricing fields as NDF.
             warn(f"  [WARN] Pricing failed for {rname}: {e}")
-            enriched = resource.copy()
-            enriched["unit"]               = "NDF"
-            enriched["quantity"]           = 0
-            enriched["unit_price_usd"]     = 0.0
-            enriched["estimated_cost_usd"] = 0.0
-            enriched_resources.append(enriched)
-            skipped += 1
+            price = _normalise({"price_status": "error",
+                                "price_note": f"{type(e).__name__}: {e}"})
 
-    success_msg = f"\n[PRICER] Done. Priced: {priced}  |  Errors: {skipped}\n"
-    success(success_msg) if skipped == 0 else warn(success_msg)
+        enriched = resource.copy()
+        enriched.update(price)
+        enriched_resources.append(enriched)
+        status_counts[price["price_status"]] = status_counts.get(price["price_status"], 0) + 1
+
+    costed   = sum(n for s, n in status_counts.items() if s in COSTED_STATUSES)
+    unpriced = total - costed
+    breakdown = ", ".join(f"{s}: {n}" for s, n in sorted(status_counts.items())
+                          if s not in COSTED_STATUSES)
+    msg = f"\n[PRICER] Done. Costed: {costed}  |  Unpriced: {unpriced}"
+    if unpriced:
+        warn(msg + f"  ({breakdown})\n")
+    else:
+        success(msg + "\n")
     return enriched_resources

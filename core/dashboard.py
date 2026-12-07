@@ -154,6 +154,14 @@ def _style_data_cell(cell, value, row_even: bool = True,
         cell.number_format = number_format
 
 
+def _unpriced_mask(df: pd.DataFrame) -> pd.Series:
+    """True for rows that have no cost estimate (see exporter.COSTED_STATUSES)."""
+    if "price_status" not in df.columns:
+        return pd.Series(False, index=df.index)
+    status = df["price_status"].fillna("NDF")
+    return ~status.isin(["priced", "no_direct_cost", "", "NDF"])
+
+
 # ── Sheet 1: Summary ───────────────────────────────────────
 
 def _build_summary_sheet(ws, df: pd.DataFrame, source_file: str) -> None:
@@ -204,13 +212,15 @@ def _build_summary_sheet(ws, df: pd.DataFrame, source_file: str) -> None:
     total_cost  = costs.sum()
     n_resources = len(df)
     n_subs      = df["subscription_name"].nunique()
-    ndf_count   = (df == "NDF").sum().sum()  # Count across all columns
+    n_unpriced  = int(_unpriced_mask(df).sum())
 
+    cost_label = ("Est. Monthly Cost (priced only)" if n_unpriced
+                  else "Total Est. Monthly Cost (USD)")
     kpis = [
-        ("Total Est. Monthly Cost (USD)", f"${total_cost:,.2f}", "$#,##0.00"),
+        (cost_label,                      f"${total_cost:,.2f}", "$#,##0.00"),
         ("Total Resources",               n_resources,           "#,##0"),
         ("Subscriptions",                 n_subs,                "#,##0"),
-        ("NDF Fields",                    int(ndf_count),        "#,##0"),
+        ("Unpriced Resources",            n_unpriced,            "#,##0"),
     ]
 
     # KPI positions: (label_col, value_col) pairs
@@ -473,6 +483,9 @@ def _build_raw_data_sheet(ws, df: pd.DataFrame) -> None:
         ("Quantity",               "quantity",           10, "#,##0.00"),
         ("Unit Price (USD)",       "unit_price_usd",     14, "$#,##0.0000"),
         ("Est. Monthly Cost (USD)","estimated_cost_usd", 18, "$#,##0.00"),
+        ("Price Status",           "price_status",       16, None),
+        ("Price Note",             "price_note",         36, None),
+        ("Resource ID",            "resource_id",        48, None),
     ]
 
     # Set column widths and header row
@@ -484,15 +497,24 @@ def _build_raw_data_sheet(ws, df: pd.DataFrame) -> None:
     # Data rows
     costs = pd.to_numeric(df["estimated_cost_usd"], errors="coerce").fillna(0)
 
+    unpriced = _unpriced_mask(df)
+
     for row_idx, (df_i, row) in enumerate(df.iterrows(), start=2):
         even      = row_idx % 2 == 0
-        zero_cost = costs.iloc[row_idx - 2] == 0
+        zero_cost = costs.iloc[row_idx - 2] == 0 and not unpriced.iloc[row_idx - 2]
 
         ws.row_dimensions[row_idx].height = 16
 
         for col_idx, (_, key, _, fmt) in enumerate(columns, start=1):
             value  = row.get(key, "NDF")
+            if pd.isna(value):
+                value = None                 # blank cell, e.g. unpriced cost
             is_ndf = str(value).strip().upper() == "NDF"
+            # Unpriced rows: highlight the blank cost and the status so
+            # they read as "unknown", not as a cheap resource.
+            if unpriced.iloc[row_idx - 2] and key in (
+                    "estimated_cost_usd", "unit_price_usd", "price_status"):
+                is_ndf = True
 
             # Convert numeric strings back to floats for numeric columns
             if fmt and not is_ndf:
