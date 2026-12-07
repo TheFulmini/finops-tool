@@ -350,7 +350,18 @@ list API cannot be scoped to a single parent, and an RG-scoped query filtered by
 returns every resource of that type in the group. The child's own id is the only
 reliable statement of its parentage, so the id prefix is the fix.
 
+**Follow-up — doubled parent prefix.** The ARM generic listing returns a nested
+resource's name with its ancestry (`sql-prod-ecom/maindb`, not `maindb`; Microsoft's
+`az resource list` output shows `akvrotation-sql/master`). The extractor prefixed the
+parent again, so a real tenant would have produced `sql-prod-ecom/sql-prod-ecom/maindb`.
+The mock tenant used bare leaf names and hid it. The fixture now returns ARM-shaped
+names, and the parent is added only when the name does not already carry it. Still
+open: the listing also returns each server's `master` system database, which is
+extracted as a row.
+
 *Evidence:* `test_data_quality.py::test_guard_nested_sql_no_duplication`,
+`::test_guard_nested_name_is_not_double_prefixed`,
+`::test_guard_fixture_uses_arm_nested_names`,
 `::test_guard_nested_cost_is_not_double_counted`,
 `::test_guard_owning_parent_requires_a_segment_boundary`,
 `::test_guard_one_child_query_per_resource_group`,

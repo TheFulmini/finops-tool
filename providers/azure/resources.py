@@ -181,6 +181,23 @@ def _list_top_level_resources(
 
 # ── Nested resource listing ────────────────────────────────
 
+def _nested_resource_name(owner_name: str, child_name: str) -> str:
+    """
+    Return the child's name qualified by its owning parent exactly once.
+
+    The ARM generic listing already returns a nested resource's name with its
+    ancestry, e.g. "myserver/mydb" for a SQL database, so prefixing the parent
+    again would give "myserver/myserver/mydb". A bare leaf name ("mydb") is
+    still qualified, so the result is the same whichever form the API returns.
+    """
+    owner_name = owner_name or ""
+    child_name = child_name or ""
+    if child_name.lower().startswith(owner_name.lower() + "/"):
+        return child_name
+    leaf = child_name.rsplit("/", 1)[-1]
+    return f"{owner_name}/{leaf}"
+
+
 def _owning_parent(child_id: str, parents: List[Any]):
     """
     Return the parent resource that owns `child_id`, or None if none does.
@@ -301,8 +318,8 @@ def _list_nested_resources(
                 "subscription_id":   subscription_id,
                 "subscription_name": subscription_name,
                 "resource_group":    parent_rg,
-                # The owning parent's name, e.g. "myserver/mydb"
-                "resource_name":     f"{owner.name}/{child.name}",
+                # Qualified by the owning parent once, e.g. "myserver/mydb"
+                "resource_name":     _nested_resource_name(owner.name, child.name),
                 "resource_type":     resource_type,
                 "location":          child.location or owner.location or "",
                 "sku":               sku_name,
