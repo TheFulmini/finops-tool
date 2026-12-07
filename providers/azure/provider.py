@@ -11,12 +11,14 @@
 # modularity guarantee that makes adding AWS/GCP easy later.
 # ============================================================
 
+from datetime import date
 from typing import List, Dict, Any
 
 from providers.base import BaseProvider
 from providers.azure.auth import get_credential
 from providers.azure import resources as azure_resources
 from providers.azure import pricing as azure_pricing
+from providers.azure import cost_management as azure_costs
 
 
 class AzureProvider(BaseProvider):
@@ -92,6 +94,21 @@ class AzureProvider(BaseProvider):
             Dict with unit, quantity, unit_price_usd, estimated_cost_usd.
         """
         return azure_pricing.get_price(resource)
+
+    def get_billed_costs(
+        self,
+        subscription_id: str,
+        start: date,
+        end: date,
+        metric: str = "amortized",
+    ) -> Dict[str, Any]:
+        """
+        Billed cost per resource from Azure Cost Management.
+        Raises providers.base.BillingUnavailable when it can't be read.
+        """
+        self._require_auth()
+        return azure_costs.query_billed_costs(
+            self._credential, subscription_id, start, end, metric)
 
     # ── Private helpers ────────────────────────────────────
 

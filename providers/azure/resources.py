@@ -9,6 +9,14 @@
 #   - Identity fields  (subscription, resource group, name, type, location)
 #   - Sizing fields    (SKU name, SKU tier, VM size) where available
 #
+# Note on VM sizes:
+#   The generic resources list API returns identity, SKU and tags
+#   only: it never returns `properties` (its $expand accepts just
+#   createdTime, changedTime and provisioningState). A VM's size
+#   lives in properties.hardwareProfile.vmSize, so we read it from
+#   the Compute API (virtual_machines.list_all) and join on the
+#   resource ID. Without this every VM is priced at $0.
+#
 # Note on nested resource types:
 #   Types like Microsoft.Sql/servers/databases have two segments
 #   after the namespace (servers AND databases). The generic
@@ -16,13 +24,18 @@
 #   and use a dedicated sub-resource query instead.
 # ============================================================
 
+import json
 from typing import List, Dict, Any
 
+from azure.mgmt.compute import ComputeManagementClient
 from azure.mgmt.resource.resources import ResourceManagementClient
 from azure.mgmt.subscription import SubscriptionClient
 from azure.core.exceptions import HttpResponseError
 
 from core.console import header, success, warn, info, dim
+
+
+VM_TYPE = "Microsoft.Compute/virtualMachines"
 
 
 # ── Helpers ────────────────────────────────────────────────
@@ -56,17 +69,68 @@ def _safe_sku(resource) -> tuple:
 
 def _safe_size(resource) -> str:
     """
-    Extract VM size from the properties bag, if present.
-    Only Microsoft.Compute/virtualMachines exposes this field.
-    Returns empty string for all other resource types.
+    Extract a VM size from a resource's `properties`, if it carries one.
+
+    The SDK deserialises GenericResource.properties as a plain dict in the
+    raw ARM camelCase shape, i.e. {"hardwareProfile": {"vmSize": "..."}}.
+    Compute SDK models expose an object with `.hardware_profile.vm_size`
+    instead. Both shapes are accepted.
+
+    Note: resources.list() never populates `properties`, so for listed VMs
+    this returns "" and the size comes from _list_vm_sizes() instead.
+    Returns "" for anything without a hardware profile.
     """
+    props = getattr(resource, "properties", None)
+    if not props:
+        return ""
+
+    if isinstance(props, dict):
+        hw = props.get("hardwareProfile") or props.get("hardware_profile")
+        if isinstance(hw, dict):
+            return hw.get("vmSize") or hw.get("vm_size") or ""
+        return ""
+
+    hw = getattr(props, "hardware_profile", None)
+    size = getattr(hw, "vm_size", None) if hw is not None else None
+    return size if isinstance(size, str) else ""
+
+
+def _list_vm_sizes(credential, subscription_id: str) -> Dict[str, str]:
+    """
+    Return {lower-cased VM resource ID: VM size} for every VM in a subscription.
+
+    Uses the Compute API's virtual_machines.list_all(), one paged call per
+    subscription, because the generic resource list does not return VM
+    properties. Needs only Reader on the subscription.
+
+    On failure it warns and returns {}: the VMs are still listed, but with
+    no size, and get_resources() reports how many could not be sized.
+    """
+    sizes: Dict[str, str] = {}
     try:
-        # properties is an AdditionalProperties dict — not all types have it
-        if resource.properties and hasattr(resource.properties, "hardware_profile"):
-            return resource.properties.hardware_profile.vm_size or ""
-    except Exception:
-        pass
-    return ""
+        compute = ComputeManagementClient(credential, subscription_id)
+        for vm in compute.virtual_machines.list_all():
+            hw = getattr(vm, "hardware_profile", None)
+            size = getattr(hw, "vm_size", None) if hw is not None else None
+            # vm_size is a str; older SDKs typed it as a str-Enum
+            size = getattr(size, "value", size)
+            if vm.id and size:
+                sizes[vm.id.lower()] = str(size)
+    except HttpResponseError as e:
+        warn(f"  [WARN] Could not read VM sizes from the Compute API: {e.message}")
+    return sizes
+
+
+def _tags_json(resource) -> str:
+    """
+    Serialise a resource's tags as compact JSON with sorted keys, so the
+    CSV keeps every tag for showback/chargeback. Untagged → "{}".
+    """
+    tags = getattr(resource, "tags", None) or {}
+    if not isinstance(tags, dict):
+        return "{}"
+    return json.dumps({str(k): "" if v is None else str(v) for k, v in tags.items()},
+                      sort_keys=True, ensure_ascii=False)
 
 
 def _parse_resource_group(resource_id: str) -> str:
@@ -131,6 +195,7 @@ def _list_top_level_resources(
     subscription_id: str,
     subscription_name: str,
     resource_type: str,
+    vm_sizes: Dict[str, str] | None = None,
 ) -> List[Dict[str, Any]]:
     """
     List resources of a single top-level type within a subscription.
@@ -146,11 +211,15 @@ def _list_top_level_resources(
         subscription_id:   Current subscription ID.
         subscription_name: Human-readable subscription name.
         resource_type:     e.g. "Microsoft.Compute/virtualMachines"
+        vm_sizes:          {lower-cased resource ID: VM size} from
+                           _list_vm_sizes(), used because the list API
+                           does not return VM properties.
 
     Returns:
         List of normalised resource dicts.
     """
     results = []
+    vm_sizes = vm_sizes or {}
 
     # OData filter narrows results server-side — faster than filtering locally
     filter_expr = f"resourceType eq '{resource_type}'"
@@ -158,7 +227,7 @@ def _list_top_level_resources(
     try:
         for resource in client.resources.list(filter=filter_expr, expand="createdTime,changedTime,provisioningState"):
             sku_name, sku_tier = _safe_sku(resource)
-            size = _safe_size(resource)
+            size = _safe_size(resource) or vm_sizes.get((resource.id or "").lower(), "")
             rg   = _parse_resource_group(resource.id)
 
             results.append({
@@ -170,6 +239,8 @@ def _list_top_level_resources(
                 "location":          resource.location or "",
                 "sku":               sku_name,
                 "size":              size or sku_tier,  # fallback to SKU tier
+                "resource_id":       resource.id or "",
+                "tags":              _tags_json(resource),
             })
 
     except HttpResponseError as e:
@@ -180,6 +251,53 @@ def _list_top_level_resources(
 
 
 # ── Nested resource listing ────────────────────────────────
+
+def _nested_resource_name(owner_name: str, child_name: str) -> str:
+    """
+    Return the child's name qualified by its owning parent exactly once.
+
+    The ARM generic listing already returns a nested resource's name with its
+    ancestry, e.g. "myserver/mydb" for a SQL database, so prefixing the parent
+    again would give "myserver/myserver/mydb". A bare leaf name ("mydb") is
+    still qualified, so the result is the same whichever form the API returns.
+    """
+    owner_name = owner_name or ""
+    child_name = child_name or ""
+    if child_name.lower().startswith(owner_name.lower() + "/"):
+        return child_name
+    leaf = child_name.rsplit("/", 1)[-1]
+    return f"{owner_name}/{leaf}"
+
+
+def _owning_parent(child_id: str, parents: List[Any]):
+    """
+    Return the parent resource that owns `child_id`, or None if none does.
+
+    A child's ARM id embeds its whole ancestry, so the owner is the parent
+    whose id is the longest prefix of the child's:
+
+        parent  .../providers/Microsoft.Sql/servers/sql-prod-ecom
+        child   .../providers/Microsoft.Sql/servers/sql-prod-ecom/databases/maindb
+
+    Longest prefix rather than first match, so a deeper hierarchy still resolves
+    to the closest ancestor. The comparison is case-insensitive, as ARM ids are.
+    """
+    child = (child_id or "").rstrip("/").lower()
+    if not child:
+        return None
+
+    owner = None
+    owner_len = -1
+    for parent in parents:
+        parent_id = (parent.id or "").rstrip("/").lower()
+        if not parent_id:
+            continue
+        # Require a full segment boundary: ".../servers/sql-prod-ecom" must not
+        # match a child of ".../servers/sql-prod-ecom-archive".
+        if child.startswith(parent_id + "/") and len(parent_id) > owner_len:
+            owner, owner_len = parent, len(parent_id)
+    return owner
+
 
 def _list_nested_resources(
     client: ResourceManagementClient,
@@ -192,11 +310,16 @@ def _list_nested_resources(
 
     For nested types we must:
       1. First list the parent resources (e.g. SQL servers)
-      2. Then for each parent, list its children (e.g. databases)
+      2. Then list the children of each parent (e.g. databases)
 
-    Azure's generic list API does not surface nested resources
-    directly, so we use resources.list_by_resource_group with
-    the parent resource ID as the scope.
+    Azure's generic list API does not surface nested resources directly, and it
+    cannot be scoped to a single parent: a resource-group-scoped query filtered
+    by type returns *every* resource of that type in the group, whichever parent
+    it hangs off. So we ask once per resource group and attribute each child to
+    the parent whose ARM id prefixes the child's id.
+
+    Asking per group rather than per parent is also fewer calls: two SQL servers
+    sharing a resource group cost one child query, not two.
 
     Args:
         client:            ResourceManagementClient for the subscription.
@@ -227,37 +350,54 @@ def _list_nested_resources(
         warn(f"  [WARN] Could not list parent {parent_type}: {e.message}")
         return results
 
-    # Step 2: for each parent, list its children
-    for parent in parents:
-        parent_rg   = _parse_resource_group(parent.id)
-        parent_name = parent.name
+    if not parents:
+        return results
 
+    # Group the parents by resource group so each group is queried exactly once.
+    parents_by_rg: Dict[str, List[Any]] = {}
+    for parent in parents:
+        parent_rg = _parse_resource_group(parent.id)
+        if not parent_rg:
+            warn(f"  [WARN] Skipping {parent.name}: no resource group in its id")
+            continue
+        parents_by_rg.setdefault(parent_rg, []).append(parent)
+
+    # Step 2: per resource group, list the children and attribute each one
+    for parent_rg, rg_parents in parents_by_rg.items():
         try:
-            # The Azure SDK exposes nested resources via list_by_resource_group
-            # with explicit parent_resource_* parameters
-            children = client.resources.list_by_resource_group(
+            children = list(client.resources.list_by_resource_group(
                 resource_group_name=parent_rg,
                 filter=f"resourceType eq '{resource_type}'",
                 expand="createdTime",
-            )
-
-            for child in children:
-                sku_name, sku_tier = _safe_sku(child)
-
-                results.append({
-                    "subscription_id":   subscription_id,
-                    "subscription_name": subscription_name,
-                    "resource_group":    parent_rg,
-                    # Include parent name for clarity, e.g. "myserver/mydb"
-                    "resource_name":     f"{parent_name}/{child.name}",
-                    "resource_type":     resource_type,
-                    "location":          child.location or parent.location or "",
-                    "sku":               sku_name,
-                    "size":              sku_tier,
-                })
-
+            ))
         except HttpResponseError as e:
-            warn(f"  [WARN] Could not list children of {parent_name}: {e.message}")
+            warn(f"  [WARN] Could not list children in {parent_rg}: {e.message}")
+            continue
+
+        for child in children:
+            owner = _owning_parent(child.id, rg_parents)
+            if owner is None:
+                # Never invent an attribution. A child that matches no parent in
+                # this group is reported and dropped, rather than being hung off
+                # whichever parent happened to be iterating.
+                warn(f"  [WARN] Skipping {child.name}: no parent in {parent_rg} owns it")
+                continue
+
+            sku_name, sku_tier = _safe_sku(child)
+
+            results.append({
+                "subscription_id":   subscription_id,
+                "subscription_name": subscription_name,
+                "resource_group":    parent_rg,
+                # Qualified by the owning parent once, e.g. "myserver/mydb"
+                "resource_name":     _nested_resource_name(owner.name, child.name),
+                "resource_type":     resource_type,
+                "location":          child.location or owner.location or "",
+                "sku":               sku_name,
+                "size":              sku_tier,
+                "resource_id":       child.id or "",
+                "tags":              _tags_json(child),
+            })
 
     return results
 
@@ -300,8 +440,16 @@ def get_resources(
         if _is_nested_type(rtype):
             # e.g. Microsoft.Sql/servers/databases
             found = _list_nested_resources(client, sub_id, sub_name, rtype)
+        elif rtype.lower() == VM_TYPE.lower():
+            # The list API omits VM properties, so sizes come from Compute
+            vm_sizes = _list_vm_sizes(credential, sub_id)
+            found = _list_top_level_resources(client, sub_id, sub_name, rtype, vm_sizes)
+            unsized = [r["resource_name"] for r in found if not r["size"]]
+            if unsized:
+                warn(f"     [WARN] {len(unsized)} VM(s) have no size and will be priced at $0: "
+                     + ", ".join(unsized[:5]) + (" ..." if len(unsized) > 5 else ""))
         else:
-            # e.g. Microsoft.Compute/virtualMachines
+            # e.g. Microsoft.Storage/storageAccounts
             found = _list_top_level_resources(client, sub_id, sub_name, rtype)
 
         success(f"     Found: {len(found)}")

@@ -235,3 +235,14 @@ def capture_output(monkeypatch):
 
     monkeypatch.setattr("builtins.print", mock_print)
     return output
+
+
+# ── Isolation ──────────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+def _reset_azure_pricing_state():
+    """Each test starts with an empty price cache and a closed circuit breaker."""
+    from providers.azure import pricing
+    pricing.reset_pricing_state()
+    yield
+    pricing.reset_pricing_state()

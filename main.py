@@ -33,7 +33,7 @@ import os
 from datetime import datetime
 
 from core.console import header, success, error, info, dim, highlight, warn
-from core import extractor, pricer, exporter, dashboard, ai_advisor
+from core import extractor, pricer, exporter, dashboard, ai_advisor, billing
 
 
 # ── Provider registry ──────────────────────────────────────
@@ -149,7 +149,52 @@ Examples:
         help=(
             "Extract resources but skip the pricing step. "
             "Useful for a quick inventory run. "
-            "Price columns will be written as NDF."
+            "Price columns are left blank with price_status=not_priced."
+        ),
+    )
+
+    # Optional: copy chosen tags into their own columns for showback
+    parser.add_argument(
+        "--tag-columns",
+        metavar="KEY",
+        nargs="+",
+        default=None,
+        help=(
+            "Tag names to copy into their own 'tag:<name>' columns, e.g. "
+            "--tag-columns costCenter owner. Matching is case-insensitive. "
+            "All tags are always kept as JSON in the 'tags' column."
+        ),
+    )
+
+    # Where the 'cost' column comes from (see core/billing.py)
+    parser.add_argument(
+        "--cost-source",
+        choices=["hybrid", "estimate"],
+        default="hybrid",
+        help=(
+            "hybrid (default): billed cost from Azure Cost Management where "
+            "readable (needs Cost Management Reader), list-price estimate "
+            "otherwise, labelled per row in cost_basis. "
+            "estimate: list-price estimates only, no billing API calls."
+        ),
+    )
+    parser.add_argument(
+        "--cost-metric",
+        choices=list(billing.METRICS),
+        default="amortized",
+        help=(
+            "amortized (default): reservation and savings plan purchases "
+            "spread over the resources that used them. actual: as invoiced."
+        ),
+    )
+    parser.add_argument(
+        "--billing-period",
+        choices=list(billing.PERIODS),
+        default="last-month",
+        help=(
+            "last-month (default): the previous full calendar month. "
+            "month-to-date: fresher but partial, so not comparable to the "
+            "monthly estimates."
         ),
     )
 
@@ -165,6 +210,14 @@ Examples:
     )
 
     return parser.parse_args()
+
+
+def _is_positive_number(value) -> bool:
+    """True if value parses as a number > 0 (CSV cells arrive as strings)."""
+    try:
+        return float(value) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 # ── Banner ─────────────────────────────────────────────────
@@ -192,6 +245,8 @@ def print_banner(provider_name: str, args: argparse.Namespace) -> None:
 
     dim(f"  Output:    {args.output}")
     dim(f"  Pricing:   {'Disabled (--no-pricing)' if args.no_pricing else 'Enabled'}")
+    if not args.no_pricing:
+        dim(f"  Cost from: {'billed (' + args.cost_metric + ', ' + args.billing_period + '), estimate fallback' if args.cost_source == 'hybrid' else 'list-price estimate only'}")
     dim(f"  Dashboard: {args.dashboard if args.dashboard else 'Disabled'}")
     print()
 
@@ -252,15 +307,36 @@ def main() -> None:
     # ── 4. Enrich with pricing ─────────────────────────────
     if args.no_pricing:
         warn("[MAIN] Pricing skipped (--no-pricing flag set).")
-        # Fill price columns with NDF so the CSV schema is consistent
+        # Leave costs blank (unknown), not 0, so nobody reads them as free.
+        # Rows imported with an existing price keep it.
         for r in resources:
-            r.setdefault("unit",               "NDF")
-            r.setdefault("quantity",           0)
-            r.setdefault("unit_price_usd",     0.0)
-            r.setdefault("estimated_cost_usd", 0.0)
+            has_cost = _is_positive_number(r.get("estimated_cost_usd"))
+            if r.get("price_status") in (None, "", "NDF") and not has_cost:
+                r.setdefault("unit", "NDF")
+                r["quantity"] = r["unit_price_usd"] = r["estimated_cost_usd"] = None
+                r["price_status"] = "not_priced"
+                r["price_note"]   = "--no-pricing was set"
     else:
         header("[MAIN] Fetching retail prices...")
         resources = pricer.enrich(resources, provider)
+
+    # ── 4b. Cost of record: billed cost, estimate fallback ─
+    billing_stats = {"transient_failures": 0}
+    if not args.no_pricing:
+        if args.cost_source == "hybrid":
+            start, end = billing.billing_period(args.billing_period)
+            resources, billing_stats = billing.apply_billed_costs(
+                resources, provider, start, end, args.cost_metric,
+                # Live runs list billed items outside the inventory too, so
+                # totals match the bill. A re-priced CSV keeps its own rows.
+                add_unmatched=not args.input,
+            )
+        else:
+            for r in resources:
+                r.update(billing.estimate_fallback(r, "--cost-source estimate"))
+
+    if args.tag_columns:
+        exporter.add_tag_columns(resources, args.tag_columns)
 
     # ── 5. Export to CSV ───────────────────────────────────
     header("[MAIN] Exporting to CSV...")
@@ -270,6 +346,23 @@ def main() -> None:
     if args.dashboard:
         header("[MAIN] Generating Excel dashboard...")
         dashboard.generate(args.output, args.dashboard)
+
+    # A failed price lookup means the numbers are incomplete for reasons
+    # that may clear on a re-run. Exit non-zero so schedulers notice,
+    # after the CSV (with those rows marked lookup_failed) is written.
+    # Rows covered by a billed cost don't need their estimate.
+    failed = sum(1 for r in resources if r.get("price_status") == "lookup_failed"
+                 and r.get("cost_basis") not in ("amortized", "actual"))
+    if failed:
+        warn(f"[MAIN] {failed} price lookup(s) failed after retries; "
+             f"those rows are marked lookup_failed. Exiting with status 2.")
+    if billing_stats.get("transient_failures"):
+        warn(f"[MAIN] Billed costs could not be read for "
+             f"{billing_stats['transient_failures']} subscription(s) because of "
+             f"throttling or server errors; they fell back to estimates. "
+             f"Exiting with status 2.")
+    if failed or billing_stats.get("transient_failures"):
+        sys.exit(2)
 
     success("[MAIN] All done.\n")
 

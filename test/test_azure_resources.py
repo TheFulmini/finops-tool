@@ -6,7 +6,8 @@
 #   - _is_nested_type() correctly identifies nested types
 #   - _parse_resource_group() extracts RG from resource IDs
 #   - _safe_sku() handles missing SKU gracefully
-#   - _safe_size() extracts VM sizes correctly
+#   - _safe_size() reads VM sizes from the real SDK dict shape
+#   - _list_vm_sizes() / get_resources() size VMs via the Compute API
 # ============================================================
 
 import pytest
@@ -144,45 +145,139 @@ class TestSafeSku:
 
 
 class TestSafeSize:
-    """Tests for _safe_size() function."""
+    """Tests for _safe_size().
 
-    def test_extracts_vm_size(self):
-        """Should extract VM size from hardware profile."""
+    The Azure SDK deserialises GenericResource.properties as a plain dict in
+    ARM camelCase. An earlier version of these tests used MagicMock objects
+    with `.hardware_profile`, which real Azure never returns, and so hid the
+    bug where every live VM got no size and was priced at $0.
+    """
+
+    def test_extracts_vm_size_from_real_sdk_dict_shape(self):
+        """The shape the SDK really produces: a dict with hardwareProfile.vmSize."""
+        from azure.mgmt.resource.resources.models import GenericResourceExpanded
+        real = GenericResourceExpanded._deserialize(
+            {"id": "/subscriptions/s/resourceGroups/rg/providers/"
+                   "Microsoft.Compute/virtualMachines/vm1",
+             "name": "vm1",
+             "properties": {"hardwareProfile": {"vmSize": "Standard_D2s_v3"}}},
+            [],
+        )
+        assert isinstance(real.properties, dict)   # pin the SDK behaviour
+        assert resources._safe_size(real) == "Standard_D2s_v3"
+
+    def test_extracts_vm_size_from_compute_model_shape(self):
+        """Compute SDK models expose .hardware_profile.vm_size."""
         mock_resource = MagicMock()
         mock_resource.properties.hardware_profile.vm_size = "Standard_D2s_v3"
-        
-        size = resources._safe_size(mock_resource)
-        
-        assert size == "Standard_D2s_v3"
+        assert resources._safe_size(mock_resource) == "Standard_D2s_v3"
 
     def test_returns_empty_string_no_properties(self):
-        """Should return empty string if properties don't exist."""
+        """resources.list() never returns properties: must not crash."""
         mock_resource = MagicMock()
         mock_resource.properties = None
-        
-        size = resources._safe_size(mock_resource)
-        
-        assert size == ""
+        assert resources._safe_size(mock_resource) == ""
 
-    def test_returns_empty_string_no_hardware_profile(self):
-        """Should return empty string if hardware_profile doesn't exist."""
+    def test_returns_empty_string_dict_without_hardware_profile(self):
+        mock_resource = MagicMock()
+        mock_resource.properties = {"addressSpace": {"addressPrefixes": ["10.0.0.0/16"]}}
+        assert resources._safe_size(mock_resource) == ""
+
+    def test_returns_empty_string_no_hardware_profile_attr(self):
         mock_resource = MagicMock()
         mock_resource.properties = MagicMock(spec=[])  # No hardware_profile attr
-        
-        size = resources._safe_size(mock_resource)
-        
-        assert size == ""
+        assert resources._safe_size(mock_resource) == ""
 
-    def test_handles_exception_gracefully(self):
-        """Should return empty string if any exception occurs."""
+    def test_returns_empty_string_when_vm_size_is_none(self):
         mock_resource = MagicMock()
-        mock_resource.properties = MagicMock()
-        mock_resource.properties.hardware_profile = MagicMock()
         mock_resource.properties.hardware_profile.vm_size = None
-        
-        size = resources._safe_size(mock_resource)
-        
-        assert size == ""
+        assert resources._safe_size(mock_resource) == ""
+
+
+def _vm(vm_id, size):
+    vm = MagicMock()
+    vm.id = vm_id
+    vm.hardware_profile.vm_size = size
+    return vm
+
+
+VM_ID = "/subscriptions/sub-1/resourceGroups/RG-App/providers/Microsoft.Compute/virtualMachines/vm-web-01"
+
+
+class TestListVmSizes:
+    """Tests for _list_vm_sizes(), which reads sizes from the Compute API."""
+
+    def test_maps_lowercased_id_to_size(self, monkeypatch):
+        client = MagicMock()
+        client.virtual_machines.list_all.return_value = [_vm(VM_ID, "Standard_B2s")]
+        monkeypatch.setattr(resources, "ComputeManagementClient", lambda cred, sub: client)
+
+        assert resources._list_vm_sizes(object(), "sub-1") == {VM_ID.lower(): "Standard_B2s"}
+
+    def test_skips_vms_without_size(self, monkeypatch):
+        client = MagicMock()
+        client.virtual_machines.list_all.return_value = [_vm(VM_ID, None)]
+        monkeypatch.setattr(resources, "ComputeManagementClient", lambda cred, sub: client)
+
+        assert resources._list_vm_sizes(object(), "sub-1") == {}
+
+    def test_http_error_warns_and_returns_empty(self, monkeypatch, capsys):
+        from azure.core.exceptions import HttpResponseError
+        client = MagicMock()
+        client.virtual_machines.list_all.side_effect = HttpResponseError(message="AuthorizationFailed")
+        monkeypatch.setattr(resources, "ComputeManagementClient", lambda cred, sub: client)
+
+        assert resources._list_vm_sizes(object(), "sub-1") == {}
+        assert "Could not read VM sizes" in capsys.readouterr().out
+
+
+class TestGetResourcesVmSizing:
+    """get_resources() must size VMs even though the list API omits properties."""
+
+    def _list_client(self, monkeypatch):
+        listed = MagicMock()
+        listed.id = VM_ID.upper()            # ARM ids are case-insensitive
+        listed.name = "vm-web-01"
+        listed.location = "westeurope"
+        listed.sku = None
+        listed.properties = None             # what resources.list() really returns
+        rmc = MagicMock()
+        rmc.resources.list.return_value = [listed]
+        monkeypatch.setattr(resources, "ResourceManagementClient", lambda cred, sub: rmc)
+
+    def test_vm_size_joined_from_compute_api(self, monkeypatch):
+        self._list_client(monkeypatch)
+        compute = MagicMock()
+        compute.virtual_machines.list_all.return_value = [_vm(VM_ID, "Standard_D4s_v5")]
+        monkeypatch.setattr(resources, "ComputeManagementClient", lambda cred, sub: compute)
+
+        rows = resources.get_resources(object(), {"id": "sub-1", "name": "Prod"},
+                                       ["Microsoft.Compute/virtualMachines"])
+        assert [r["size"] for r in rows] == ["Standard_D4s_v5"]
+
+    def test_unsized_vms_are_reported_not_silent(self, monkeypatch, capsys):
+        self._list_client(monkeypatch)
+        compute = MagicMock()
+        compute.virtual_machines.list_all.return_value = []
+        monkeypatch.setattr(resources, "ComputeManagementClient", lambda cred, sub: compute)
+
+        rows = resources.get_resources(object(), {"id": "sub-1", "name": "Prod"},
+                                       ["Microsoft.Compute/virtualMachines"])
+        assert rows[0]["size"] == ""
+        out = capsys.readouterr().out
+        assert "1 VM(s) have no size" in out and "vm-web-01" in out
+
+    def test_compute_api_not_called_without_vms(self, monkeypatch):
+        rmc = MagicMock()
+        rmc.resources.list.return_value = []
+        monkeypatch.setattr(resources, "ResourceManagementClient", lambda cred, sub: rmc)
+        called = []
+        monkeypatch.setattr(resources, "ComputeManagementClient",
+                            lambda cred, sub: called.append(sub))
+
+        resources.get_resources(object(), {"id": "sub-1", "name": "Prod"},
+                                ["Microsoft.Storage/storageAccounts"])
+        assert called == []
 
 
 class TestResourceTypeFormatting:

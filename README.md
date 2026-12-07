@@ -90,7 +90,78 @@ python main.py --provider azure --output inventory.csv --no-pricing
 
 # Test with sample data (no Azure login required)
 python main.py --provider azure --input data/sample_data.csv --output costs.csv --dashboard dashboard.xlsx
+
+# List-price estimates only (no Cost Management permission needed)
+python main.py --provider azure --output costs.csv --cost-source estimate
+
+# Copy chosen tags into their own columns for showback (all tags are always in `tags`)
+python main.py --provider azure --output costs.csv --tag-columns costCenter owner
 ```
+
+### Reading the output: unpriced rows are blank, not $0
+
+Every row has a `price_status`. Only `priced` and `no_direct_cost` (e.g. VNets)
+carry a cost; for every other status the cost cells are **blank**, so an unknown
+price is never shown or summed as $0. The console total is labelled a lower
+bound whenever any row is unpriced.
+
+| `price_status` | Meaning |
+|---|---|
+| `priced` | Retail list price found |
+| `no_direct_cost` | Genuinely $0 (VNet; peering/egress billed elsewhere) |
+| `unsupported_type` | No pricing handler for this resource type yet |
+| `missing_input` | No VM size / SKU / location to look up |
+| `no_price_found` | Price API answered but had no matching row |
+| `lookup_failed` | Price API unreachable after retries |
+| `invalid_price` | Price API returned an unusable value (missing, negative, non-numeric) |
+| `error` | Unexpected error while pricing (see `price_note`) |
+| `not_priced` | Run with `--no-pricing` |
+
+`price_note` gives the reason; `resource_id` and `tags` (JSON) identify the
+resource and its owner/cost centre.
+
+Transient price-API errors (network, timeouts, 429, 5xx) are retried up to 4
+times with backoff, honouring `Retry-After`. Failed lookups are never cached.
+After 5 lookups fail in a row the API is skipped for the rest of the run.
+If any row ends as `lookup_failed`, the CSV is still written and the tool
+**exits with status 2** so a scheduler notices the numbers are incomplete.
+
+### Billed cost vs list-price estimate (`cost`, `cost_basis`)
+
+Use the **`cost`** column. By default (`--cost-source hybrid`) it is what Azure
+actually billed for the previous full month, read from the Cost Management
+Query API, so reservations, savings plans, negotiated rates and Azure Hybrid
+Benefit are included. Where no billed cost is available it falls back to the
+list-price estimate, and `cost_basis` says which one you are looking at:
+
+| `cost_basis` | Meaning |
+|---|---|
+| `amortized` | Billed, with reservation/savings plan purchases spread over the resources that used them (default) |
+| `actual` | Billed, as invoiced (`--cost-metric actual`) |
+| `list_estimate` | Retail list price estimate in USD (the `estimated_cost_usd` column); `cost_note` says why |
+| `none` | Neither billed cost nor an estimate; `cost` is blank |
+
+`currency` is the billing currency (e.g. EUR) for billed rows and USD for
+estimates. The console summary and dashboard total one currency only and list
+the others apart: billed EUR and estimated USD are never added together.
+
+Live runs also add rows for billed items that are not in the scanned
+inventory (managed disks, public IPs, bandwidth, types not in
+`resources.yaml`), with `price_status = not_estimated`, so the total matches
+the bill. `--input` re-pricing keeps the file's own rows.
+
+**Permissions for billed cost:** the identity needs **Cost Management
+Reader** (or Reader) on each subscription. On an Enterprise Agreement the
+enterprise admin must enable *Account owners can view charges*; on a
+Microsoft Customer Agreement the billing profile owner must enable *Azure
+charges*. Classic CSP and sponsorship subscriptions have no Cost Management
+data. Without access the tool warns once per subscription and uses estimates;
+use `--cost-source estimate` to skip the billing API entirely.
+
+Billed data is pre-tax and excludes credits, refreshes about every 4 hours, and
+can lag up to 48 hours for new resources. `--billing-period month-to-date`
+gives fresher but partial figures. If billing reads fail after retries
+(throttling, 5xx) the CSV is still written and the tool exits with status 2.
 
 ## Sample Data
 

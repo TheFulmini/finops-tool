@@ -14,19 +14,23 @@
 #
 # Missing data convention:
 #   Text fields with no data use "NDF" (No Data Found).
-#   Numeric fields (prices, quantities) default to 0 so that
-#   sums and formulas in Excel still work correctly.
+#   Cost fields (quantity, unit_price_usd, estimated_cost_usd)
+#   are left BLANK when a row could not be priced, never 0:
+#   a blank is "unknown", a 0 would claim "free". Excel's SUM
+#   and pandas' sum both skip blanks. price_status says why.
 #
 # We use pandas for CSV handling because it deals gracefully
 # with encoding issues, mixed types, and missing columns.
 # ============================================================
 
+import json
 import pandas as pd
 import os
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 from core.console import header, success, warn, error, info, dim, highlight, item
+from core.spreadsheet_safety import neutralise
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +51,35 @@ COLUMNS = [
     "location",
     "sku",
     "size",
+    "cost",
+    "currency",
+    "cost_basis",
     "unit",
     "quantity",
     "unit_price_usd",
     "estimated_cost_usd",
+    "price_status",
+    "price_note",
+    "cost_note",
+    "billing_period",
+    "resource_id",
+    "tags",
 ]
+
+# Numeric cost columns: blank when unpriced, numeric otherwise.
+COST_COLUMNS = ("quantity", "unit_price_usd", "estimated_cost_usd")
+
+# price_status values whose cost columns hold a real figure.
+COSTED_STATUSES = {"priced", "no_direct_cost"}
+
+# Cost of record (see core/billing.py): billed cost, or the list-price
+# estimate when no billed cost is available. Blank when neither exists.
+COST_OF_RECORD_COLUMN = "cost"
+
+# Free-text columns where empty is a meaningful value (no NDF).
+OPTIONAL_TEXT_COLUMNS = {"price_note", "tags", "currency", "cost_basis",
+                         "cost_note", "billing_period"}
+TAG_COLUMN_PREFIX = "tag:"
 
 # Text columns that should show "NDF" when empty.
 # Numeric columns are intentionally excluded — 0 is more useful than "NDF"
@@ -60,6 +88,7 @@ NDF = "NDF"
 TEXT_COLUMNS = {
     "subscription_id", "subscription_name", "resource_group",
     "resource_name", "resource_type", "location", "sku", "size", "unit",
+    "price_status", "resource_id",
 }
 
 
@@ -85,8 +114,19 @@ def export_csv(
         warn("[EXPORT] No resources to export. Output file not created.")
         return
 
+    # Every row gets a cost of record. Rows that never went through
+    # core.billing (estimate-only runs, --no-pricing) use their estimate.
+    from core.billing import ensure_cost_of_record   # avoid import cycle
+    resources = [dict(r) for r in resources]
+    ensure_cost_of_record(resources)
+
     # Build a DataFrame from the list of dicts
     df = pd.DataFrame(resources)
+
+    # Every canonical column is always present so the schema is stable.
+    for col in COLUMNS:
+        if col not in df.columns:
+            df[col] = pd.NA
 
     # Reorder: canonical columns first, then any extras
     extra_cols   = [c for c in df.columns if c not in COLUMNS]
@@ -96,10 +136,27 @@ def export_csv(
     # Apply NDF / 0 defaults to missing or empty cells
     _apply_ndf_defaults(df)
 
-    # Round float columns to 4 decimal places for readability
-    for col in ["unit_price_usd", "estimated_cost_usd"]:
+    # Whole-number quantities (730 h, 100 GB) stay whole even when blanks
+    # force the column to float.
+    if "quantity" in df.columns:
+        q = pd.to_numeric(df["quantity"], errors="coerce")
+        if (q.dropna() % 1 == 0).all():
+            df["quantity"] = q.astype("Int64")
+
+    # Round cost columns for readability. Blanks stay blank.
+    for col in ["unit_price_usd", "estimated_cost_usd", COST_OF_RECORD_COLUMN]:
         if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).round(4)
+            df[col] = pd.to_numeric(df[col], errors="coerce").round(4)
+
+    # Neutralise spreadsheet formula injection. Resource names, SKUs and any
+    # value carried through from an --input CSV are attacker-influenced, and a
+    # name like "=cmd|'/c calc'!A1" is executed when the file is opened in a
+    # spreadsheet. Numeric columns are already coerced above, so they cannot
+    # hold a formula-like string and are left alone.
+    for col in df.columns:
+        if pd.api.types.is_numeric_dtype(df[col]):
+            continue
+        df[col] = df[col].map(neutralise)
 
     try:
         # utf-8-sig adds a BOM so Excel opens the file with correct encoding
@@ -175,7 +232,16 @@ def import_csv(input_path: str) -> List[Dict[str, Any]]:
                     pass
 
                 if is_nan or value == "nan":
-                    row[key] = NDF if key in TEXT_COLUMNS else 0
+                    if key in TEXT_COLUMNS:
+                        row[key] = NDF
+                    elif key in COST_COLUMNS or key == COST_OF_RECORD_COLUMN:
+                        # Blank cost in the file means "unknown" — keep it so
+                        # a --no-pricing round-trip doesn't turn it into $0.
+                        row[key] = None
+                    elif key in OPTIONAL_TEXT_COLUMNS or key.startswith(TAG_COLUMN_PREFIX):
+                        row[key] = ""
+                    else:
+                        row[key] = 0
 
         return resources
 
@@ -191,13 +257,33 @@ def _apply_ndf_defaults(df: pd.DataFrame) -> None:
     Replace empty/NaN cells with NDF (text columns) or 0 (numeric columns).
     Modifies df in-place.
     """
+    costed = _costed_mask(df)
     for col in df.columns:
         if col in TEXT_COLUMNS:
             # Replace NaN and empty strings with NDF
             df[col] = df[col].fillna(NDF).replace("", NDF)
+        elif col in COST_COLUMNS:
+            # Costed rows: missing → 0. Unpriced rows: stay blank.
+            df.loc[costed, col] = df.loc[costed, col].fillna(0)
+        elif col in OPTIONAL_TEXT_COLUMNS or col.startswith(TAG_COLUMN_PREFIX):
+            df[col] = df[col].fillna("")
+        elif col == COST_OF_RECORD_COLUMN:
+            pass                                    # blank = unknown, never 0
         else:
-            # Replace NaN with 0 for numeric columns
+            # Replace NaN with 0 for other (numeric) columns
             df[col] = df[col].fillna(0)
+
+
+def _costed_mask(df: pd.DataFrame) -> pd.Series:
+    """
+    True for rows whose cost columns hold a real figure.
+    Rows with no price_status (legacy data from before the column
+    existed) count as costed so old CSVs behave exactly as before.
+    """
+    if "price_status" not in df.columns:
+        return pd.Series(True, index=df.index)
+    status = df["price_status"]
+    return status.isin(COSTED_STATUSES) | status.isna() | status.isin(["", NDF])
 
 
 def _fill_missing_columns(df: pd.DataFrame) -> None:
@@ -207,76 +293,164 @@ def _fill_missing_columns(df: pd.DataFrame) -> None:
     Modifies df in-place.
     """
     # Map each canonical column to its appropriate default
-    defaults = {col: (NDF if col in TEXT_COLUMNS else "0") for col in COLUMNS}
-
-    for col, default in defaults.items():
-        if col not in df.columns:
-            df[col] = default
+    for col in COLUMNS:
+        if col in df.columns:
+            continue
+        if col in TEXT_COLUMNS:
+            default = NDF
+        elif col in COST_COLUMNS:
+            default = "0"
+        else:
+            default = ""
+        df[col] = default
+        # New optional columns are absent from every pre-existing CSV;
+        # don't warn about those.
+        if (col not in OPTIONAL_TEXT_COLUMNS and col != COST_OF_RECORD_COLUMN
+                and col not in {"price_status", "resource_id"}):
             warn(f"  [IMPORT] Missing column '{col}' added with default: {default}")
+
+
+def primary_currency(df: pd.DataFrame) -> Optional[str]:
+    """
+    The currency most of the cost of record is in (billing currency when
+    billed data was read, else USD). None when nothing has a cost.
+    """
+    if COST_OF_RECORD_COLUMN not in df.columns or "currency" not in df.columns:
+        return None
+    costs = pd.to_numeric(df[COST_OF_RECORD_COLUMN], errors="coerce")
+    cur   = df["currency"].where(costs.notna()).replace("", pd.NA).dropna()
+    if cur.empty:
+        return None
+    return str(cur.value_counts().index[0])
 
 
 def _print_summary(df: pd.DataFrame) -> None:
     """
     Print a colour-coded cost summary to the terminal after export.
-    Gives an at-a-glance view without needing to open the CSV.
+
+    Totals use the cost of record (billed where available, list-price
+    estimate otherwise), in one currency at a time: billed EUR and
+    estimated USD are never added together. Rows with no cost are counted
+    and called out, never summed as 0.
     """
     divider = "─" * 57
 
-    highlight(f"\n{divider}")
-    highlight(f"  COST SUMMARY — Estimated Monthly (USD)")
-    highlight(divider)
-
-    if "estimated_cost_usd" not in df.columns:
+    if COST_OF_RECORD_COLUMN not in df.columns:
+        highlight(f"\n{divider}")
         warn("  No pricing data available.")
         highlight(divider + "\n")
         return
 
-    # Convert to numeric — NDF rows and errors become 0
-    costs = pd.to_numeric(df["estimated_cost_usd"], errors="coerce").fillna(0)
-    total = costs.sum()
+    costs    = pd.to_numeric(df[COST_OF_RECORD_COLUMN], errors="coerce")
+    currency = df["currency"].fillna("").astype(str) if "currency" in df.columns \
+        else pd.Series("USD", index=df.index)
+    basis    = df["cost_basis"].fillna("").astype(str) if "cost_basis" in df.columns \
+        else pd.Series("", index=df.index)
+    primary  = primary_currency(df) or "USD"
 
-    highlight(f"\n  Total:  ${total:>12,.2f}\n")
+    in_total = costs.notna() & (currency == primary)
+    no_cost  = costs.isna()
+    other    = costs.notna() & (currency != primary)
+    total    = costs[in_total].sum()
 
-    # Breakdown by resource type
+    billed_n = int((in_total & basis.isin(["amortized", "actual"])).sum())
+    est_n    = int((in_total & (basis == "list_estimate")).sum())
+
+    highlight(f"\n{divider}")
+    highlight(f"  COST SUMMARY — {primary}")
+    highlight(divider)
+
+    lower_bound = bool(no_cost.any() or other.any())
+    label = "Total (rows with a cost only — lower bound)" if lower_bound else "Total"
+    highlight(f"\n  {label}:  {total:>14,.2f} {primary}")
+    info(f"    from billed cost:         {billed_n} row(s)")
+    info(f"    from list-price estimate: {est_n} row(s)")
+    if billed_n and est_n:
+        warn("    Billed and estimated figures are mixed in this total; "
+             "filter cost_basis to separate them.")
+
+    df_copy = df.copy()
+    df_copy["_cost"]    = costs.where(in_total)
+    df_copy["_no_cost"] = ~in_total
+
     if "resource_type" in df.columns:
-        info("  By resource type:")
-        df_copy = df.copy()
-        df_copy["_cost"] = costs
-
-        # Exclude rows priced at 0 (NDF or free resources) from the breakdown
-        # but still show them with a note
+        info("\n  By resource type:")
+        df_copy["_type"] = df_copy["resource_type"].astype(str).str.lower()
+        display = df_copy.groupby("_type")["resource_type"].first()
         by_type = (
-            df_copy.groupby("resource_type")["_cost"]
-            .sum()
-            .sort_values(ascending=False)
+            df_copy.groupby("_type")
+            .agg(cost=("_cost", "sum"), missing=("_no_cost", "sum"), n=("_cost", "size"))
+            .sort_values("cost", ascending=False)
         )
-        for rtype, cost in by_type.items():
-            cost_str = f"${cost:>10,.2f}"
-            if cost == 0:
-                # Zero-cost rows (e.g. VNets, or NDF pricing) shown dimmed
-                dim(f"    {rtype:<50} {cost_str}  (no price data)")
+        for key, r in by_type.iterrows():
+            rtype    = display[key]
+            cost_str = f"{r['cost']:>12,.2f}"
+            if r["missing"] == r["n"]:
+                warn(f"    {rtype:<50} {'—':>12}  (NO COST: {int(r['n'])} row(s))")
+            elif r["missing"]:
+                warn(f"    {rtype:<50} {cost_str}  (+{int(r['missing'])} row(s) without a cost)")
             else:
                 info(f"    {rtype:<50} {cost_str}")
 
-    # Breakdown by subscription (only if more than one)
     if "subscription_name" in df.columns:
         valid_subs = df["subscription_name"].replace(NDF, pd.NA).dropna()
         if valid_subs.nunique() > 1:
             info("\n  By subscription:")
-            df_copy = df.copy()
-            df_copy["_cost"] = costs
             by_sub = (
                 df_copy.groupby("subscription_name")["_cost"]
                 .sum()
                 .sort_values(ascending=False)
             )
             for sub, cost in by_sub.items():
-                info(f"    {sub:<50} ${cost:>10,.2f}")
+                info(f"    {sub:<50} {cost:>12,.2f}")
 
-    # Count of NDF rows (pricing not available) as a quality indicator
-    ndf_count = (df.get("unit", pd.Series(dtype=str)) == NDF).sum()
-    if ndf_count > 0:
-        warn(f"\n  Note: {ndf_count} resource(s) have no price data (NDF).")
-        warn(f"  Check the resource type handlers in providers/azure/pricing.py")
+    if other.any():
+        warn(f"\n  {int(other.sum())} row(s) are in another currency and are not "
+             f"in the total above:")
+        for cur, amount in costs[other].groupby(currency[other]).sum().items():
+            warn(f"    {cur or '?':<8} {amount:>14,.2f}")
+
+    if no_cost.any():
+        warn(f"\n  {int(no_cost.sum())} of {len(df)} resource(s) have NO cost "
+             f"(no billed cost and no estimate) and are excluded from the total.")
+        if "price_status" in df.columns:
+            for status, n in df.loc[no_cost, "price_status"].value_counts().items():
+                warn(f"    {status:<20} {n}")
+        warn("  Filter cost_basis = none in the CSV to see them.")
 
     highlight(f"\n{divider}\n")
+
+
+# ── Tag helpers ────────────────────────────────────────────
+
+def parse_tags(value: Any) -> Dict[str, str]:
+    """Parse the JSON `tags` cell back into a dict ({} if absent/invalid)."""
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str) or not value.strip() or value == NDF:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def add_tag_columns(
+    resources: List[Dict[str, Any]],
+    tag_keys: Optional[List[str]],
+) -> List[Dict[str, Any]]:
+    """
+    Copy selected tags into their own `tag:<key>` columns so cost can be
+    pivoted by e.g. costCenter or owner in Excel. Tag names are matched
+    case-insensitively, as Azure treats them. Modifies rows in place.
+    """
+    keys = [k.strip() for k in (tag_keys or []) if k and k.strip()]
+    if not keys:
+        return resources
+    for row in resources:
+        tags = {str(k).lower(): v for k, v in parse_tags(row.get("tags")).items()}
+        for key in keys:
+            value = tags.get(key.lower())
+            row[f"{TAG_COLUMN_PREFIX}{key}"] = "" if value is None else str(value)
+    return resources

@@ -163,9 +163,11 @@ class TestPriceVirtualMachine:
         }
         
         result = pricing._price_virtual_machine(resource)
-        
-        assert result["unit_price_usd"] == 0.0
-        assert result["estimated_cost_usd"] == 0.0
+
+        # Unknown, not free: cost is blank and the reason is recorded
+        assert result["unit_price_usd"] is None
+        assert result["estimated_cost_usd"] is None
+        assert result["price_status"] == pricing.STATUS_MISSING_INPUT
 
     def test_returns_empty_price_no_location(self):
         """Should return empty price if location is missing."""
@@ -175,9 +177,11 @@ class TestPriceVirtualMachine:
         }
         
         result = pricing._price_virtual_machine(resource)
-        
-        assert result["unit_price_usd"] == 0.0
-        assert result["estimated_cost_usd"] == 0.0
+
+        # Unknown, not free: cost is blank and the reason is recorded
+        assert result["unit_price_usd"] is None
+        assert result["estimated_cost_usd"] is None
+        assert result["price_status"] == pricing.STATUS_MISSING_INPUT
 
     def test_estimates_730_hours_per_month(self):
         """Should use 730 hours as monthly estimate."""
@@ -259,8 +263,9 @@ class TestPriceStorageAccount:
         }
         
         result = pricing._price_storage_account(resource)
-        
-        assert result["unit_price_usd"] == 0.0
+
+        assert result["unit_price_usd"] is None
+        assert result["price_status"] == pricing.STATUS_MISSING_INPUT
 
 
 class TestPriceVirtualNetwork:
@@ -277,19 +282,22 @@ class TestPriceVirtualNetwork:
         assert result["estimated_cost_usd"] == 0.0
         assert result["quantity"] == 0
         assert "peering" in result["unit"].lower() or "N/A" in result["unit"]
+        # The one genuine $0 — marked as such, not as unpriced
+        assert result["price_status"] == pricing.STATUS_NO_DIRECT_COST
 
 
 class TestEmptyPrice:
     """Tests for _empty_price() function."""
 
-    def test_returns_zero_price(self):
-        """_empty_price should return all zeros."""
+    def test_returns_blank_not_zero_price(self):
+        """_empty_price means 'unknown': cost fields are None, never 0."""
         result = pricing._empty_price("1 Hour")
-        
+
         assert result["unit"] == "1 Hour"
-        assert result["quantity"] == 0
-        assert result["unit_price_usd"] == 0.0
-        assert result["estimated_cost_usd"] == 0.0
+        assert result["quantity"] is None
+        assert result["unit_price_usd"] is None
+        assert result["estimated_cost_usd"] is None
+        assert result["price_status"] == pricing.STATUS_MISSING_INPUT
 
     def test_handles_custom_unit(self):
         """Should accept and return custom unit string."""
@@ -331,9 +339,10 @@ class TestGetPrice:
         }
         
         result = pricing.get_price(resource)
-        
-        assert result["unit_price_usd"] == 0.0
-        assert result["estimated_cost_usd"] == 0.0
+
+        assert result["unit_price_usd"] is None
+        assert result["estimated_cost_usd"] is None
+        assert result["price_status"] == pricing.STATUS_UNSUPPORTED
 
     def test_normalizes_resource_type_case(self):
         """Should normalize resource type to lowercase for matching."""
