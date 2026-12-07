@@ -139,6 +139,9 @@ class FakeSubscriptionClient:
 
 # ── fake retail price endpoint ────────────────────────────────────────────
 class _FakeResponse:
+    status_code = 200
+    headers: dict = {}
+
     def __init__(self, payload):
         self._payload = payload
 
@@ -159,6 +162,8 @@ class _FakeRequests:
     def __init__(self, table: dict, calls: list, fail_on: str | None = None):
         import requests as _requests
         self.RequestException = _requests.RequestException
+        self.HTTPError = _requests.HTTPError
+        self.Response = _requests.Response
         self.exceptions = _requests.exceptions
         self._table = table
         self.calls = calls
@@ -200,7 +205,8 @@ def install(monkeypatch, fail_on: str | None = None):
     monkeypatch.setattr(az_res, "ComputeManagementClient", FakeComputeManagementClient)
 
     recorder = PriceApiRecorder(fail_on=fail_on)
-    az_price._price_cache.clear()                 # module-level cache
+    az_price.reset_pricing_state()                # cache, failure counters
+    monkeypatch.setattr(az_price, "_sleep", lambda s: None)   # no real backoff
     monkeypatch.setattr(az_price, "requests", recorder.shim)
     return recorder
 

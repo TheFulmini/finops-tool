@@ -19,6 +19,12 @@ import pytest
 
 import offline_harness as H
 
+
+def _cost(r, col="estimated_cost_usd"):
+    """Blank means unknown: None, never 0."""
+    v = r.get(col, "")
+    return float(v) if v not in ("", None) else None
+
 REPO = H.REPO
 
 
@@ -45,49 +51,49 @@ def test_guard_end_to_end_repricing_run(run_cli, tmp_path, monkeypatch):
     rows = H.read_rows(out)
     assert len(rows) == len(H.normalized_rows())
     assert all("estimated_cost_usd" in r for r in rows)
-    priced = [r for r in rows if float(r["estimated_cost_usd"]) > 0]
+    priced = [r for r in rows if (_cost(r) or 0) > 0]
     assert priced, "nothing was priced at all"
 
 
-def test_confirmed_end_to_end_loses_rows_to_pricing_errors(run_cli, tmp_path, monkeypatch):
+def test_fixed_end_to_end_unpriced_rows_are_flagged_not_zeroed(run_cli, tmp_path, monkeypatch):
     """
-    DEFECT: the single malformed (string) price row raises TypeError inside
-    get_price; pricer.enrich swallows it and writes NDF/0. The run reports
-    success. A pricing outage or API change would therefore degrade quietly
-    into '$0.00' rather than failing the run.
+    FIXED (was: pricing errors were swallowed into NDF/$0 and the run reported
+    success). Every row without a price is now blank, carries a price_status
+    saying why and a price_note, and none is written as 0.
     """
     H.install(monkeypatch)
     out = tmp_path / "priced.csv"
     run_cli(["--provider", "azure", "--input", str(H.NORMALIZED_CSV), "--output", str(out)])
     rows = H.read_rows(out)
-    ndf = [r for r in rows if r["unit"] == "NDF"]
-    assert ndf, "expected the malformed price row to fall back to NDF"
-    assert all(float(r["estimated_cost_usd"]) == 0 for r in ndf)
+    blank = [r for r in rows if r["estimated_cost_usd"] == ""]
+    assert blank, "expected some unpriced rows in the mock estate"
+    assert all(r["price_status"] not in ("priced", "no_direct_cost", "") for r in blank)
+    assert all(r["price_note"] for r in blank)
 
 
 def test_confirmed_end_to_end_unpriced_estate_share(run_cli, tmp_path, monkeypatch):
     """
-    DEFECT (scale): measure how much of the estate reports $0.00. This is the
-    headline data-quality number for the report.
+    Measure how much of the estate has no list-price estimate. These rows
+    used to read $0.00; they are now blank and labelled, so the share is
+    visible instead of hidden.
     """
     H.install(monkeypatch)
     out = tmp_path / "priced.csv"
     run_cli(["--provider", "azure", "--input", str(H.NORMALIZED_CSV), "--output", str(out)])
     rows = H.read_rows(out)
 
-    zero = [r for r in rows if float(r["estimated_cost_usd"]) == 0]
-    unsupported = [r for r in rows if r["unit"] == "Unsupported type"]
-    na_unit = [r for r in rows if r["unit"].startswith("N/A")]
-    ndf = [r for r in rows if r["unit"] == "NDF"]
+    unknown = [r for r in rows if _cost(r) is None]
+    unsupported = [r for r in rows if r["price_status"] == "unsupported_type"]
+    genuine_zero = [r for r in rows if r["price_status"] == "no_direct_cost"]
 
     assert len(rows) == len(H.normalized_rows())
-    print(f"\n  rows                : {len(rows)}")
-    print(f"  $0.00 rows          : {len(zero)} ({len(zero)/len(rows):.1%})")
-    print(f"    of which unsupported type: {len(unsupported)}")
-    print(f"    of which N/A unit        : {len(na_unit)}")
-    print(f"    of which NDF             : {len(ndf)}")
+    print(f"\n  rows                  : {len(rows)}")
+    print(f"  no estimate (blank)   : {len(unknown)} ({len(unknown)/len(rows):.1%})")
+    print(f"    of which unsupported: {len(unsupported)}")
+    print(f"  genuine $0 (VNets)    : {len(genuine_zero)}")
 
-    assert len(zero) / len(rows) > 0.25, "expected >25% of the estate to report $0"
+    assert not [r for r in rows if _cost(r) == 0 and r["price_status"] != "no_direct_cost"], \
+        "a row without a real price was written as $0"
     assert len(unsupported) >= 100, "expected the unpriced types to dominate"
 
 
@@ -108,7 +114,7 @@ def test_guard_end_to_end_sql_rows_are_not_fabricated(run_cli, tmp_path, monkeyp
                      "sql-prod-report/dwdb"], names
 
     # and the reported SQL total is the real one
-    total = sum(float(r["estimated_cost_usd"]) for r in sql)
+    total = sum(_cost(r) or 0 for r in sql)
     assert total == pytest.approx((2 * 0.10 + 0.275) * 730, rel=1e-6), total
 
 
@@ -119,8 +125,8 @@ def test_guard_end_to_end_no_pricing_mode(run_cli, tmp_path):
              "--output", str(out), "--no-pricing"])
     rows = H.read_rows(out)
     assert len(rows) == len(H.normalized_rows())
-    assert all(float(r["estimated_cost_usd"]) == 0 for r in rows)
-    assert all(r["unit"] == "NDF" for r in rows)
+    assert all(r["estimated_cost_usd"] == "" for r in rows)
+    assert all(r["price_status"] == "not_priced" for r in rows)
 
 
 def test_guard_end_to_end_deterministic(run_cli, tmp_path, monkeypatch):
@@ -144,10 +150,10 @@ def test_confirmed_estate_metrics_for_report(run_cli, tmp_path, monkeypatch):
     run_cli(["--provider", "azure", "--input", str(H.NORMALIZED_CSV), "--output", str(out)])
     rows = H.read_rows(out)
 
-    total = sum(float(r["estimated_cost_usd"]) for r in rows)
+    total = sum(_cost(r) or 0 for r in rows)
     by_type = defaultdict(float)
     for r in rows:
-        by_type[r["resource_type"]] += float(r["estimated_cost_usd"])
+        by_type[r["resource_type"]] += _cost(r) or 0
 
     print("\n  ── ESTATE METRICS ──────────────────────────────")
     print(f"  rows                     : {len(rows)}")
@@ -156,7 +162,7 @@ def test_confirmed_estate_metrics_for_report(run_cli, tmp_path, monkeypatch):
     print("  top cost drivers:")
     for t, c in sorted(by_type.items(), key=lambda kv: -kv[1])[:8]:
         print(f"    {c:>12,.2f}  {t}")
-    print(f"  rows with a non-zero cost: {sum(1 for r in rows if float(r['estimated_cost_usd']) > 0)}")
+    print(f"  rows with a non-zero cost: {sum(1 for r in rows if (_cost(r) or 0) > 0)}")
     print(f"  rows with quantity == 730: {sum(1 for r in rows if r['quantity'] == '730')}")
     print(f"  rows with quantity == 100: {sum(1 for r in rows if r['quantity'] == '100')}")
 
@@ -166,25 +172,20 @@ def test_confirmed_estate_metrics_for_report(run_cli, tmp_path, monkeypatch):
 
 def test_confirmed_assumption_vs_measured_ratio(run_cli, tmp_path, monkeypatch):
     """
-    DEFECT (trust): every non-zero cost in the report rests on either a fixed
-    quantity assumption (730 h, 100 GB) or a real measuring of nothing. No row
-    carries a measured usage figure, so 100% of the estate total is modelled
-    rather than observed. This test asserts that no usage data is present.
+    STILL TRUE for the estimate columns: every list-price estimate rests on a
+    fixed quantity (730 h, 100 GB), never on measured usage.
     """
     H.install(monkeypatch)
     out = tmp_path / "priced.csv"
     run_cli(["--provider", "azure", "--input", str(H.NORMALIZED_CSV), "--output", str(out)])
     rows = H.read_rows(out)
 
-    known_quantities = {"730", "100"}
     vm_qty = {r["quantity"] for r in rows if r["resource_type"] ==
               "Microsoft.Compute/virtualMachines"}
     assert "730" in vm_qty
-    assert vm_qty <= {"730", "0"}, vm_qty     # 0 only where pricing failed
+    assert vm_qty <= {"730", ""}, vm_qty      # blank only where pricing failed
     assert {r["quantity"] for r in rows if r["resource_type"] ==
-            "Microsoft.Storage/storageAccounts"} <= {"100", "730", "0"}
-    measured_cols = [c for c in rows[0] if "usage" in c or "actual" in c or "measured" in c]
-    assert not measured_cols
+            "Microsoft.Storage/storageAccounts"} <= {"100", "730", ""}
 
 
 def test_confirmed_tags_collected_but_never_exported(run_cli, tmp_path, monkeypatch):

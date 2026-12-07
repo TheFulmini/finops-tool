@@ -367,18 +367,18 @@ def test_guard_reservation_prices_filtered(monkeypatch):
     assert got["unit_price_usd"] == pytest.approx(0.252)
 
 
-def test_confirmed_negative_price_accepted(monkeypatch):
+def test_fixed_negative_price_rejected(monkeypatch):
     """
-    DEFECT: a negative retailPrice is used as-is. Nothing validates the sign,
-    so a bad price row produces a negative cost that silently *reduces* the
-    estate total.
+    FIXED (was: a negative retailPrice was used as-is and reduced the estate
+    total). It is now rejected: no cost, price_status=invalid_price.
     """
     import providers.azure.pricing as az_price
     H.install(monkeypatch)
     got = az_price.get_price({"resource_type": "Microsoft.Compute/virtualMachines",
                               "size": "Standard_B1s", "location": "centralus"})
-    assert got["unit_price_usd"] == pytest.approx(-1.25)
-    assert got["estimated_cost_usd"] < 0
+    assert got["unit_price_usd"] is None
+    assert got["estimated_cost_usd"] is None
+    assert got["price_status"] == "invalid_price"
 
 
 def test_confirmed_zero_price_for_paid_sku_accepted(monkeypatch):
@@ -395,24 +395,24 @@ def test_confirmed_zero_price_for_paid_sku_accepted(monkeypatch):
     assert got["estimated_cost_usd"] == 0.0
 
 
-def test_confirmed_missing_retail_price_becomes_zero(monkeypatch):
+def test_fixed_missing_retail_price_is_not_zero(monkeypatch):
     """
-    DEFECT: a price row with no `retailPrice` key becomes 0.0 via
-    `.get("retailPrice", 0.0)`, silently zeroing a $30/hour SKU.
+    FIXED (was: a row with no retailPrice became 0.0, zeroing a $30/hour SKU).
+    It is now unknown (blank) with price_status=invalid_price.
     """
     import providers.azure.pricing as az_price
     H.install(monkeypatch)
     got = az_price.get_price({"resource_type": "Microsoft.Compute/virtualMachines",
                               "size": "Standard_M128s_v2", "location": "westus3"})
-    assert got["unit_price_usd"] == 0.0
-    assert got["estimated_cost_usd"] == 0.0
+    assert got["unit_price_usd"] is None
+    assert got["estimated_cost_usd"] is None
+    assert got["price_status"] == "invalid_price"
 
 
-def test_confirmed_string_price_breaks_pricing(monkeypatch):
+def test_fixed_numeric_string_price_is_parsed(monkeypatch):
     """
-    DEFECT: a string retailPrice ("0.0846") reaches round() and raises
-    TypeError. pricer.enrich() catches it and marks the row NDF, so a
-    malformed API value silently loses the price instead of failing loudly.
+    FIXED (was: a string retailPrice "0.0846" raised TypeError and the row
+    silently became NDF/$0). A numeric string is now parsed.
     """
     import providers.azure.pricing as az_price
     from core import pricer
@@ -421,12 +421,13 @@ def test_confirmed_string_price_breaks_pricing(monkeypatch):
     r = {"resource_type": "Microsoft.Compute/virtualMachines",
          "size": "Standard_F2s_v2", "location": "brazilsouth",
          "resource_name": "vm-x"}
-    with pytest.raises(TypeError):
-        az_price.get_price(r)
+    got = az_price.get_price(r)
+    assert got["price_status"] == "priced"
+    assert got["unit_price_usd"] == pytest.approx(0.0846)
 
-    out = pricer.enrich([dict(r)], type("P", (), {"get_price": az_price.get_price})())
-    assert out[0]["unit"] == "NDF"
-    assert out[0]["estimated_cost_usd"] == 0.0
+    provider = type("P", (), {"get_price": staticmethod(az_price.get_price)})()
+    out = pricer.enrich([dict(r)], provider)
+    assert out[0]["estimated_cost_usd"] == pytest.approx(0.0846 * 730)
 
 
 def test_confirmed_conflicting_duplicate_prices_resolved_silently(monkeypatch):
@@ -488,50 +489,50 @@ def test_confirmed_vm_hours_assumed_regardless_of_power_state(monkeypatch):
     assert stopped["quantity"] == 730
 
 
-def test_confirmed_price_endpoint_failure_is_cached_as_no_data(monkeypatch):
+def test_fixed_price_endpoint_failure_is_retried_and_not_cached(monkeypatch):
     """
-    DEFECT: when the price endpoint raises, _fetch_prices breaks out of its
-    retry loop and CACHES the partial (empty) result. Every subsequent lookup for
-    that filter returns [] from cache, so a single transient network error
-    silently zeroes an entire SKU/region for the whole run — with no retry, no
-    failure counter and no non-zero exit status.
+    FIXED (was: one network error cached [] and zeroed the SKU for the whole
+    run, with no retry). Failures are now retried, never cached, and the row
+    is marked lookup_failed with no cost.
     """
     import providers.azure.pricing as az_price
     rec = H.install(monkeypatch, fail_on="Standard_D4s_v5")
+    vm = {"resource_type": "Microsoft.Compute/virtualMachines",
+          "size": "Standard_D4s_v5", "location": "eastus"}
 
-    first = az_price.get_price({"resource_type": "Microsoft.Compute/virtualMachines",
-                                "size": "Standard_D4s_v5", "location": "eastus"})
-    assert first["estimated_cost_usd"] == 0.0
-    assert first["unit"] == "1 Hour"          # looks billed, costs nothing
+    first = az_price.get_price(vm)
+    assert first["estimated_cost_usd"] is None
+    assert first["price_status"] == "lookup_failed"
     calls_after_first = len(rec.calls)
+    assert calls_after_first > 1, "failure was not retried"
 
-    second = az_price.get_price({"resource_type": "Microsoft.Compute/virtualMachines",
-                                 "size": "Standard_D4s_v5", "location": "eastus"})
-    assert second["estimated_cost_usd"] == 0.0
-    assert len(rec.calls) == calls_after_first, "failure was retried; it was not"
-
-    # cache holds the empty result under the filter key
     key = ("serviceName eq 'Virtual Machines' and armSkuName eq 'Standard_D4s_v5' "
            "and armRegionName eq 'eastus' and priceType eq 'Consumption'")
-    assert az_price._price_cache.get(key) == []
+    assert key not in az_price._price_cache
+
+    second = az_price.get_price(vm)
+    assert second["price_status"] == "lookup_failed"
+    assert len(rec.calls) > calls_after_first, "second lookup was served from cache"
 
 
-def test_guard_empty_price_response_degrades_to_zero(monkeypatch):
-    """GUARD (passes): an empty API response yields a zeroed price, no crash."""
+def test_guard_missing_location_is_unknown_not_zero(monkeypatch):
+    """GUARD: no location → no cost and price_status=missing_input, no crash."""
     import providers.azure.pricing as az_price
     H.install(monkeypatch)
     got = az_price.get_price({"resource_type": "Microsoft.Compute/virtualMachines",
                               "size": "Standard_D2s_v3", "location": ""})
-    assert got["estimated_cost_usd"] == 0.0
+    assert got["estimated_cost_usd"] is None
+    assert got["price_status"] == "missing_input"
 
 
-def test_guard_region_gap_degrades_to_zero(monkeypatch):
-    """GUARD (passes): a region the API has no rows for yields zero, no crash."""
+def test_guard_region_gap_is_unknown_not_zero(monkeypatch):
+    """GUARD: a region with no price rows → no cost, price_status=no_price_found."""
     import providers.azure.pricing as az_price
     H.install(monkeypatch)
     got = az_price.get_price({"resource_type": "Microsoft.Compute/virtualMachines",
                               "size": "Standard_B2s", "location": "southafricanorth"})
-    assert got["estimated_cost_usd"] == 0.0
+    assert got["estimated_cost_usd"] is None
+    assert got["price_status"] == "no_price_found"
 
 
 def test_guard_price_cache_reuses_filter(monkeypatch):
@@ -544,12 +545,12 @@ def test_guard_price_cache_reuses_filter(monkeypatch):
     assert len(rec.calls) == 1, rec.calls
 
 
-def test_confirmed_unsupported_types_price_at_zero(monkeypatch):
+def test_confirmed_unsupported_types_have_no_estimate(monkeypatch):
     """
-    DEFECT: 10 of the 15 resource types in the extended config have no
-    PRICE_HANDLERS entry. They are priced at $0.00 with
-    unit='Unsupported type', so a large share of real spend (AKS, ACR,
-    Cognitive Services, ML, App Gateway, public IPs, VMSS) is invisible.
+    STILL A GAP, now visible: types without a PRICE_HANDLERS entry get no
+    list-price estimate. They used to show $0.00; they are now blank with
+    price_status=unsupported_type, and with --cost-source hybrid their billed
+    cost (if readable) fills the `cost` column instead.
     """
     import providers.azure.pricing as az_price
     H.install(monkeypatch)
@@ -563,8 +564,8 @@ def test_confirmed_unsupported_types_price_at_zero(monkeypatch):
                   "Microsoft.KeyVault/vaults"):
         got = az_price.get_price({"resource_type": rtype, "location": "eastus",
                                   "sku": "Premium"})
-        assert got["estimated_cost_usd"] == 0.0
-        assert got["unit"] == "Unsupported type", rtype
+        assert got["estimated_cost_usd"] is None, rtype
+        assert got["price_status"] == "unsupported_type", rtype
 
 
 def test_confirmed_vnet_reports_non_ndf_unit_but_zero_cost():
@@ -585,38 +586,41 @@ def test_confirmed_vnet_reports_non_ndf_unit_but_zero_cost():
 # Export / reporting semantics
 # ══════════════════════════════════════════════════════════════════════════
 
-def test_confirmed_unpriced_rows_under_reported_in_summary(capsys):
+def test_fixed_unpriced_rows_counted_in_summary(capsys):
     """
-    DEFECT: _print_summary() counts only unit == 'NDF' as unpriced. Rows with
-    'Unsupported type' or 'N/A (...)' are zero-cost but not counted, so the
-    operator-facing warning understates how much of the estate is unpriced.
+    FIXED (was: only unit == 'NDF' counted as unpriced, so the warning
+    understated the gap). Every row without a cost is now counted and kept
+    out of the total; a genuine $0 (VNet, no_direct_cost) is not.
     """
     import pandas as pd
     from core import exporter
 
     df = pd.DataFrame([
         {"resource_type": "Microsoft.ContainerService/managedClusters",
-         "unit": "Unsupported type", "estimated_cost_usd": 0.0},
+         "unit": "Unsupported type", "estimated_cost_usd": None,
+         "price_status": "unsupported_type", "cost": None, "currency": "",
+         "cost_basis": "none"},
         {"resource_type": "Microsoft.Network/virtualNetworks",
-         "unit": "N/A (costs from peering/data transfer)", "estimated_cost_usd": 0.0},
+         "unit": "N/A (costs from peering/data transfer)", "estimated_cost_usd": 0.0,
+         "price_status": "no_direct_cost", "cost": 0.0, "currency": "USD",
+         "cost_basis": "list_estimate"},
         {"resource_type": "Microsoft.Compute/virtualMachines",
-         "unit": "1 Hour", "estimated_cost_usd": 70.08},
+         "unit": "1 Hour", "estimated_cost_usd": 70.08,
+         "price_status": "priced", "cost": 70.08, "currency": "USD",
+         "cost_basis": "list_estimate"},
     ])
     exporter._print_summary(df)
     out = capsys.readouterr().out
-
-    zero_cost_rows = (df["estimated_cost_usd"] == 0).sum()
-    assert zero_cost_rows == 2
-    assert "no price data (NDF)" not in out, "summary counted them after all"
-    assert "(no price data)" in out            # per-line marker only
+    assert "1 of 3 resource(s) have NO cost" in out
+    assert "unsupported_type" in out
+    assert "70.08" in out
 
 
-def test_confirmed_mixed_case_type_splits_the_cost_summary(capsys):
+def test_fixed_mixed_case_type_is_one_line_in_summary(capsys, tmp_path):
     """
-    DEFECT: pricing lowercases the type for dispatch, but the exporter groups
-    by the raw string. 'MICROSOFT.COMPUTE/VIRTUALMACHINES' and
-    'Microsoft.Compute/virtualMachines' are reported as two different resource
-    types, so the same service appears twice in the breakdown.
+    FIXED (was: 'MICROSOFT.COMPUTE/VIRTUALMACHINES' and
+    'Microsoft.Compute/virtualMachines' were two lines in the breakdown).
+    The summary now groups resource types case-insensitively.
     """
     from core import exporter
     rows = [
@@ -627,12 +631,11 @@ def test_confirmed_mixed_case_type_splits_the_cost_summary(capsys):
          "resource_name": "b", "unit": "1 Hour", "quantity": 730,
          "unit_price_usd": 0.096, "estimated_cost_usd": 70.08},
     ]
-    exporter.export_csv(rows, "/tmp/_case.csv")
+    exporter.export_csv(rows, str(tmp_path / "_case.csv"))
     out = capsys.readouterr().out
     assert "Microsoft.Compute/virtualMachines" in out
-    assert "MICROSOFT.COMPUTE/VIRTUALMACHINES" in out
-    # two separate rows for one logical service
-    assert out.count("70.08") >= 2
+    assert "MICROSOFT.COMPUTE/VIRTUALMACHINES" not in out
+    assert "140.16" in out
 
 
 def test_confirmed_duplicate_rows_not_deduplicated():
