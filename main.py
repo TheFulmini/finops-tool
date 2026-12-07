@@ -149,7 +149,20 @@ Examples:
         help=(
             "Extract resources but skip the pricing step. "
             "Useful for a quick inventory run. "
-            "Price columns will be written as NDF."
+            "Price columns are left blank with price_status=not_priced."
+        ),
+    )
+
+    # Optional: copy chosen tags into their own columns for showback
+    parser.add_argument(
+        "--tag-columns",
+        metavar="KEY",
+        nargs="+",
+        default=None,
+        help=(
+            "Tag names to copy into their own 'tag:<name>' columns, e.g. "
+            "--tag-columns costCenter owner. Matching is case-insensitive. "
+            "All tags are always kept as JSON in the 'tags' column."
         ),
     )
 
@@ -165,6 +178,14 @@ Examples:
     )
 
     return parser.parse_args()
+
+
+def _is_positive_number(value) -> bool:
+    """True if value parses as a number > 0 (CSV cells arrive as strings)."""
+    try:
+        return float(value) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 # ── Banner ─────────────────────────────────────────────────
@@ -252,15 +273,21 @@ def main() -> None:
     # ── 4. Enrich with pricing ─────────────────────────────
     if args.no_pricing:
         warn("[MAIN] Pricing skipped (--no-pricing flag set).")
-        # Fill price columns with NDF so the CSV schema is consistent
+        # Leave costs blank (unknown), not 0, so nobody reads them as free.
+        # Rows imported with an existing price keep it.
         for r in resources:
-            r.setdefault("unit",               "NDF")
-            r.setdefault("quantity",           0)
-            r.setdefault("unit_price_usd",     0.0)
-            r.setdefault("estimated_cost_usd", 0.0)
+            has_cost = _is_positive_number(r.get("estimated_cost_usd"))
+            if r.get("price_status") in (None, "", "NDF") and not has_cost:
+                r.setdefault("unit", "NDF")
+                r["quantity"] = r["unit_price_usd"] = r["estimated_cost_usd"] = None
+                r["price_status"] = "not_priced"
+                r["price_note"]   = "--no-pricing was set"
     else:
         header("[MAIN] Fetching retail prices...")
         resources = pricer.enrich(resources, provider)
+
+    if args.tag_columns:
+        exporter.add_tag_columns(resources, args.tag_columns)
 
     # ── 5. Export to CSV ───────────────────────────────────
     header("[MAIN] Exporting to CSV...")
@@ -270,6 +297,15 @@ def main() -> None:
     if args.dashboard:
         header("[MAIN] Generating Excel dashboard...")
         dashboard.generate(args.output, args.dashboard)
+
+    # A failed price lookup means the numbers are incomplete for reasons
+    # that may clear on a re-run. Exit non-zero so schedulers notice,
+    # after the CSV (with those rows marked lookup_failed) is written.
+    failed = sum(1 for r in resources if r.get("price_status") == "lookup_failed")
+    if failed:
+        warn(f"[MAIN] {failed} price lookup(s) failed after retries; "
+             f"those rows are marked lookup_failed. Exiting with status 2.")
+        sys.exit(2)
 
     success("[MAIN] All done.\n")
 
