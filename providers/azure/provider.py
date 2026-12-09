@@ -35,6 +35,9 @@ class AzureProvider(BaseProvider):
     def __init__(self):
         # Credential is set during authenticate() — not before
         self._credential = None
+        # Subscription list, read once per run (names are looked up per
+        # subscription, which would otherwise list them all every time).
+        self._subscriptions = None
 
     # ── BaseProvider implementation ────────────────────────
 
@@ -44,6 +47,7 @@ class AzureProvider(BaseProvider):
         Relies on an active `az login` session.
         """
         self._credential = get_credential()
+        self._subscriptions = None
 
     def get_subscriptions(self) -> List[Dict[str, str]]:
         """
@@ -54,7 +58,9 @@ class AzureProvider(BaseProvider):
             [{"id": "...", "name": "..."}, ...]
         """
         self._require_auth()
-        return azure_resources.list_subscriptions(self._credential)
+        if self._subscriptions is None:
+            self._subscriptions = azure_resources.list_subscriptions(self._credential)
+        return list(self._subscriptions)
 
     def get_resources(
         self,
@@ -128,6 +134,6 @@ class AzureProvider(BaseProvider):
         """
         subs = self.get_subscriptions()
         for sub in subs:
-            if sub["id"] == subscription_id:
+            if sub["id"].lower() == subscription_id.lower():
                 return sub["name"]
         return subscription_id  # Fallback to ID if name not found

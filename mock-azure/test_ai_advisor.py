@@ -53,19 +53,20 @@ def _row(name, cost, sub="sub-prod-core", rtype="Microsoft.Compute/virtualMachin
 
 # ── 1. dead code, live dependency ────────────────────────────────────────
 
-def test_confirmed_advisor_is_never_called_but_is_a_hard_startup_import():
+def test_fixed_advisor_is_never_called_and_not_imported_at_startup():
     """
-    FINDING (supply-chain / hygiene): core/ai_advisor.py is imported at
+    FIXED (supply-chain / hygiene): core/ai_advisor.py used to be imported at
     main.py:36, and ai_advisor.py:2 does `import anthropic`. Every call site is
-    commented out, so the LLM SDK is a hard dependency of a run that never uses
-    it.
+    commented out, so the LLM SDK was a hard dependency of a run that never
+    used it. The import is gone; the advisor module itself is still in the
+    repo.
 
     anthropic==1.9.0 is declared in requirements.txt and frozen in
     requirements.lock, so this does not break installs today — but it widens the
     dependency surface (and the audit surface) for code that cannot execute.
     """
-    assert re.search(r"^from core import .*\bai_advisor\b", MAIN_SRC, re.M), \
-        "advisor is not imported at module scope any more"
+    assert not re.search(r"^(from core import .*\bai_advisor\b|import core\.ai_advisor)",
+                         MAIN_SRC, re.M), "advisor is imported at module scope again"
 
     live_calls = [ln for ln in MAIN_SRC.splitlines()
                   if "FinOpsAdvisor(" in ln and not ln.lstrip().startswith("#")]
@@ -76,11 +77,11 @@ def test_confirmed_advisor_is_never_called_but_is_a_hard_startup_import():
     assert "anthropic" in req and "anthropic" in lock
 
 
-def test_confirmed_main_cannot_start_without_the_anthropic_sdk():
+def test_fixed_main_starts_without_the_anthropic_sdk():
     """
-    FINDING: the same failure mode as the Azure SDK import break. Remove
-    `anthropic` from the environment and main.py will not import at all — even
-    though the advisor is dead code and nothing else touches it.
+    FIXED: main.py used to import core.ai_advisor at startup, so without
+    `anthropic` installed the CLI would not start at all, even though the
+    advisor is dead code. The unused import is gone.
     """
     code = (
         "import sys\n"
@@ -95,8 +96,7 @@ def test_confirmed_main_cannot_start_without_the_anthropic_sdk():
     )
     r = subprocess.run([sys.executable, "-c", code], cwd=str(REPO),
                        capture_output=True, text=True, timeout=180)
-    assert "IMPORTED" not in r.stdout, "main.py imported without anthropic"
-    assert "anthropic" in r.stderr, r.stderr
+    assert "IMPORTED" in r.stdout, r.stderr
 
 
 def test_confirmed_commented_wiring_calls_functions_that_do_not_exist():
