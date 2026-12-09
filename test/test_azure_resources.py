@@ -231,6 +231,57 @@ class TestListVmSizes:
         assert "Could not read VM sizes" in capsys.readouterr().out
 
 
+class TestVmOsType:
+    """OS for pricing: Windows rows cost more, Hybrid Benefit removes the licence."""
+
+    @staticmethod
+    def _model(os_type, license_type=None):
+        from types import SimpleNamespace as NS
+        return NS(storage_profile=NS(os_disk=NS(os_type=os_type)), license_type=license_type)
+
+    @pytest.mark.parametrize("os_type,license_type,expected", [
+        ("Windows", None, "Windows"),
+        ("Windows", "Windows_Server", "Windows (Azure Hybrid Benefit)"),
+        ("Windows", "Windows_Client", "Windows (Azure Hybrid Benefit)"),
+        ("Linux", None, "Linux"),
+        ("Linux", "RHEL_BYOS", "Linux"),
+        (None, None, ""),
+    ])
+    def test_os_type(self, os_type, license_type, expected):
+        assert resources._vm_os_type(self._model(os_type, license_type)) == expected
+
+    def test_enum_values_are_read(self):
+        from enum import Enum
+
+        class OS(str, Enum):
+            WINDOWS = "Windows"
+        assert resources._vm_os_type(self._model(OS.WINDOWS)) == "Windows"
+
+    def test_details_carry_size_and_os(self, monkeypatch):
+        vm = _vm(VM_ID, "Standard_D2s_v3")
+        vm.storage_profile.os_disk.os_type = "Windows"
+        vm.license_type = None
+        client = MagicMock()
+        client.virtual_machines.list_all.return_value = [vm]
+        monkeypatch.setattr(resources, "ComputeManagementClient", lambda cred, sub: client)
+        assert resources._list_vm_details(object(), "sub-1") == {
+            VM_ID.lower(): {"size": "Standard_D2s_v3", "os_type": "Windows"}}
+
+
+class TestSafeCapacityAndKind:
+    def test_capacity(self):
+        from types import SimpleNamespace as NS
+        assert resources._safe_capacity(NS(sku=NS(capacity=3))) == "3"
+        assert resources._safe_capacity(NS(sku=NS(capacity=None))) == ""
+        assert resources._safe_capacity(NS(sku=None)) == ""
+        assert resources._safe_capacity(NS(sku=NS(capacity=True))) == ""
+
+    def test_kind(self):
+        from types import SimpleNamespace as NS
+        assert resources._safe_kind(NS(kind="app,linux")) == "app,linux"
+        assert resources._safe_kind(NS(kind=None)) == ""
+
+
 class TestGetResourcesVmSizing:
     """get_resources() must size VMs even though the list API omits properties."""
 

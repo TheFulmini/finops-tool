@@ -51,6 +51,9 @@ COLUMNS = [
     "location",
     "sku",
     "size",
+    "sku_capacity",
+    "kind",
+    "os_type",
     "cost",
     "currency",
     "cost_basis",
@@ -78,7 +81,9 @@ COST_OF_RECORD_COLUMN = "cost"
 
 # Free-text columns where empty is a meaningful value (no NDF).
 OPTIONAL_TEXT_COLUMNS = {"price_note", "tags", "currency", "cost_basis",
-                         "cost_note", "billing_period"}
+                         "cost_note", "billing_period",
+                         # Pricing inputs; blank means "not known"
+                         "sku_capacity", "kind", "os_type"}
 TAG_COLUMN_PREFIX = "tag:"
 
 # Text columns that should show "NDF" when empty.
@@ -136,12 +141,13 @@ def export_csv(
     # Apply NDF / 0 defaults to missing or empty cells
     _apply_ndf_defaults(df)
 
-    # Whole-number quantities (730 h, 100 GB) stay whole even when blanks
-    # force the column to float.
+    # Whole-number quantities (730 h, 100 GB) stay whole even when blanks or
+    # fractional ones (30.4167 days) would force the column to float.
     if "quantity" in df.columns:
         q = pd.to_numeric(df["quantity"], errors="coerce")
-        if (q.dropna() % 1 == 0).all():
-            df["quantity"] = q.astype("Int64")
+        df["quantity"] = pd.Series(
+            [None if pd.isna(v) else (int(v) if v % 1 == 0 else v) for v in q],
+            index=df.index, dtype=object)
 
     # Round cost columns for readability. Blanks stay blank.
     for col in ["unit_price_usd", "estimated_cost_usd", COST_OF_RECORD_COLUMN]:
@@ -154,7 +160,9 @@ def export_csv(
     # spreadsheet. Numeric columns are already coerced above, so they cannot
     # hold a formula-like string and are left alone.
     for col in df.columns:
-        if pd.api.types.is_numeric_dtype(df[col]):
+        # quantity is object dtype (ints and floats) but numbers only, and
+        # map() would turn its whole numbers back into floats
+        if col == "quantity" or pd.api.types.is_numeric_dtype(df[col]):
             continue
         df[col] = df[col].map(neutralise)
 

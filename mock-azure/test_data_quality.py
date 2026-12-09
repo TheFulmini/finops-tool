@@ -70,8 +70,9 @@ def test_guard_nested_cost_is_not_double_counted(monkeypatch):
     priced = [az_price.get_price(r) for r in rows]
     total = sum(p["estimated_cost_usd"] for p in priced)
 
-    # 3 real databases: 2 x Standard (0.10/h) + 1 x Hyperscale (0.275/h), 730h
-    true_total = (2 * 0.10 + 0.275) * 730
+    # 3 real databases: 2 x S0 (0.4839 per day, 730/24 days) + 1 x Hyperscale
+    # Gen5 2 vCore (0.366 per hour, 730 h)
+    true_total = 2 * 0.4839 * 730 / 24 + 0.366 * 730
     assert len(rows) == 3
     assert total == pytest.approx(true_total, rel=1e-6), \
         f"expected {true_total}, got {total}"
@@ -304,48 +305,71 @@ def test_confirmed_no_resource_id_in_output():
 # Pricing logic
 # ══════════════════════════════════════════════════════════════════════════
 
-def test_confirmed_windows_vm_priced_as_linux(monkeypatch):
+def test_fixed_windows_vm_priced_at_windows_rate(monkeypatch):
     """
-    DEFECT (material): the price payload carries a Linux metre and a Windows
-    metre for the same armSkuName. _pick_best_price() selects the LOWEST
-    retailPrice, so a Windows VM is silently priced at the Linux rate unless
-    the --no-pricing/CSV route supplies otherwise. For Standard_B2s that is
-    0.0416 vs 0.0582 — a 28.5% understatement.
+    FIXED (was: Windows VMs priced as Linux). The price payload carries a
+    Linux row and a Windows row for the same armSkuName; the lowest-price pick
+    always took Linux, understating a Windows VM by ~29% here (~49% for a real
+    D2s_v3). The extractor now reads the OS from the Compute API and the
+    Windows row is used for Windows VMs.
     """
     import providers.azure.pricing as az_price
     H.install(monkeypatch)
 
-    r = {"resource_type": "Microsoft.Compute/virtualMachines",
-         "size": "Standard_B2s", "location": "eastus"}
-    got = az_price.get_price(r)
+    def price(os_type):
+        return az_price.get_price({"resource_type": "Microsoft.Compute/virtualMachines",
+                                   "size": "Standard_B2s", "location": "eastus",
+                                   "os_type": os_type})
 
-    assert got["unit_price_usd"] == pytest.approx(0.0416)
-    windows = 0.0416 * 1.4
-    assert got["unit_price_usd"] < windows
-    assert (windows - got["unit_price_usd"]) / windows == pytest.approx(0.2857, abs=1e-3)
+    assert price("Windows")["unit_price_usd"] == pytest.approx(round(0.0416 * 1.4, 4))
+    assert price("Linux")["unit_price_usd"] == pytest.approx(0.0416)
+    # Azure Hybrid Benefit: the Windows licence isn't billed
+    ahb = price("Windows (Azure Hybrid Benefit)")
+    assert ahb["unit_price_usd"] == pytest.approx(0.0416)
+    assert "Hybrid Benefit" in ahb["price_note"]
+    # Unknown OS: Linux rate, but the assumption is written down
+    unknown = price("")
+    assert unknown["unit_price_usd"] == pytest.approx(0.0416)
+    assert "OS unknown" in unknown["price_note"]
 
-    # Prove the Windows metre really is in the response we served
+    # Prove the Windows row really is in the response we served
     served = H.PriceApiRecorder().table[
         "serviceName eq 'Virtual Machines' and armSkuName eq 'Standard_B2s' "
         "and armRegionName eq 'eastus' and priceType eq 'Consumption'"]
-    assert any("(Windows)" in i["skuName"] for i in served)
+    assert any(i["productName"].endswith("Windows") for i in served)
 
 
-def test_confirmed_os_ambiguity_ignores_os_field(monkeypatch):
+def test_fixed_extractor_reads_vm_os(monkeypatch):
+    """The OS comes from the Compute API, Hybrid Benefit from licenseType."""
+    import providers.azure.resources as az_res
+    monkeypatch.setattr(az_res, "ResourceManagementClient", H.FakeResourceManagementClient)
+    H.install(monkeypatch)
+    rows = az_res.get_resources(object(), {"id": SUB_A, "name": "Prod"},
+                                ["Microsoft.Compute/virtualMachines"])
+    by_name = {r["resource_name"]: r["os_type"] for r in rows}
+    assert by_name["vm-prod-web-01"] == "Windows"
+    assert by_name["vm-prod-web-02"] == "Windows (Azure Hybrid Benefit)"
+    assert by_name["vm-prod-api-01"] == "Linux"
+
+
+def test_fixed_app_service_plan_os_and_instances(monkeypatch):
     """
-    DEFECT: two App Service plans identical except for `kind` (linux vs
-    windows) receive an identical price, because get_price() builds its filter
-    from sku/location only and never considers the OS. The tool cannot express
-    the OS price difference at all.
+    FIXED (was: the OS was ignored, and with the real API no plan matched at
+    all because ARM says "P1v2" and the price list says "P1 v2"). Linux and
+    Windows plans now get their own rate, times the instance count.
     """
     import providers.azure.pricing as az_price
     H.install(monkeypatch)
-    a = az_price.get_price({"resource_type": "Microsoft.Web/serverFarms",
-                            "sku": "P1v2", "location": "eastus"})
-    b = az_price.get_price({"resource_type": "Microsoft.Web/serverFarms",
-                            "sku": "P1v2", "location": "eastus"})
-    assert a == b
-    assert a["estimated_cost_usd"] == pytest.approx(0.190 * 730)
+    windows = az_price.get_price({"resource_type": "Microsoft.Web/serverFarms",
+                                  "sku": "P1v2", "location": "eastus", "kind": "app",
+                                  "sku_capacity": "1"})
+    linux = az_price.get_price({"resource_type": "Microsoft.Web/serverFarms",
+                                "sku": "P1v2", "location": "eastus", "kind": "linux",
+                                "sku_capacity": "3"})
+    assert windows["price_status"] == linux["price_status"] == "priced"
+    assert windows["estimated_cost_usd"] == pytest.approx(0.190 * 730)
+    assert linux["unit_price_usd"] == pytest.approx(0.190 * 0.55)
+    assert linux["estimated_cost_usd"] == pytest.approx(0.190 * 0.55 * 730 * 3)
 
 
 def test_guard_spot_prices_filtered(monkeypatch):

@@ -24,6 +24,7 @@
 # ============================================================
 
 import random
+import re
 import time
 from typing import Callable, Dict, Any, Optional
 
@@ -290,12 +291,26 @@ def _valid_price(item: Dict[str, Any]) -> Optional[float]:
 def _lookup(
     odata: str,
     default_unit: str,
-    quantity: float,
-    narrow: Optional[Callable[[list], list]] = None,
+    quantity: Any,
+    select: Optional[Callable[[list], Any]] = None,
+    note: str = "",
 ) -> Dict[str, Any]:
     """
-    Shared lookup: fetch, keep rows with a usable price, pick the best,
+    Shared lookup: fetch, keep rows with a usable price, choose one,
     multiply by quantity. Every failure mode maps to a distinct status.
+
+    Args:
+        odata:        OData filter for the Retail Prices API.
+        default_unit: Unit shown when no row is chosen.
+        quantity:     A number, or a function of the chosen row's
+                      unitOfMeasure that returns the monthly quantity
+                      (None if the unit is not understood).
+        select:       Optional function(rows) -> (candidates, note). An
+                      empty candidate list means "no row fits this
+                      resource" and gives no_price_found with that note.
+                      Without it, every usable row is a candidate.
+        note:         Text for price_note on a priced result, such as
+                      the assumptions behind the estimate.
     """
     try:
         items = _fetch_prices(odata)
@@ -311,142 +326,378 @@ def _lookup(
         return _unpriced(STATUS_INVALID_PRICE, default_unit,
                          f"{len(items)} price row(s) returned, none with a valid retailPrice")
 
-    best = None
-    if narrow:
-        best = _pick_best_price(narrow(usable))
-    best = best or _pick_best_price(usable)
+    notes = [note] if note else []
+    candidates = usable
+    if select:
+        candidates, select_note = select(usable)
+        if select_note:
+            notes.append(select_note)
+        if not candidates:
+            return _unpriced(STATUS_NO_MATCH, default_unit,
+                             "; ".join(notes) or "no price row fits this resource")
 
+    best = _pick_best_price(candidates)
     unit_price = _valid_price(best)
+    unit = best.get("unitOfMeasure") or default_unit
+
+    qty = quantity(unit) if callable(quantity) else quantity
+    if qty is None:
+        return _unpriced(STATUS_NO_MATCH, unit,
+                         f"price unit '{unit}' is not one this tool can convert to a month")
+
+    qty = round(qty, 4)
+    if qty == int(qty):
+        qty = int(qty)        # "730", not "730.0", in the CSV
     return {
-        "unit":               best.get("unitOfMeasure") or default_unit,
-        "quantity":           quantity,
+        "unit":               unit,
+        "quantity":           qty,
         "unit_price_usd":     round(unit_price, 6),
-        "estimated_cost_usd": round(unit_price * quantity, 4),
+        "estimated_cost_usd": round(unit_price * qty, 4),
         "price_status":       STATUS_PRICED,
-        "price_note":         "",
+        "price_note":         "; ".join(notes),
     }
 
 
 # ── Per resource-type price lookups ────────────────────────
 # Each function below knows how to build the right OData filter
 # for its resource type and how to interpret the unit returned.
+#
+# The row shapes these handlers expect were checked against the live
+# API on 2026-12-09; recorded responses are in
+# test/fixtures/retail_prices/ and test/test_pricing_real_rows.py.
 
 HOURS_PER_MONTH = 730   # average month; assumes the resource runs 24/7
+DAYS_PER_MONTH  = HOURS_PER_MONTH / 24
 PLACEHOLDER_GB  = 100   # storage: real capacity is not known from ARM
+
+_UNIT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)?\s*/?\s*(hour|hours|day|days|month|months)\s*$", re.I)
+
+
+def _monthly_quantity(unit: str, per_month_count: float = 1.0) -> Optional[float]:
+    """
+    Units of `unit` in one month of 24/7 running, times per_month_count
+    (e.g. instances). "1 Hour" -> 730, "1/Day" -> 30.42, "1/Month" -> 1,
+    "10 Hours" -> 73. Returns None for a unit we can't convert, so the
+    resource is reported as unpriced instead of being mis-multiplied.
+    """
+    m = _UNIT_RE.match(unit or "")
+    if not m:
+        return None
+    size = float(m.group(1) or 1)
+    period = m.group(2).lower().rstrip("s")
+    per_month = {"hour": HOURS_PER_MONTH, "day": DAYS_PER_MONTH, "month": 1.0}[period]
+    return per_month / size * per_month_count
+
+
+def _storage_quantity(unit: str) -> Optional[float]:
+    """Placeholder GB in the price's unit: "1 GB/Month" -> 100."""
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)?\s*GB/Month\s*$", unit or "", re.I)
+    if not m:
+        return None
+    return PLACEHOLDER_GB / float(m.group(1) or 1)
+
+
+def _is_discounted_capacity(item: Dict[str, Any]) -> bool:
+    """Spot and Low Priority rows are interruptible capacity, not PAYG."""
+    text = f"{item.get('skuName', '')} {item.get('meterName', '')}".lower()
+    return "spot" in text or "low priority" in text
+
+
+def _is_windows_row(item: Dict[str, Any]) -> bool:
+    """
+    Windows VM rows carry "Windows" in productName ("Virtual Machines
+    DSv3 Series Windows"); Linux rows don't ("Virtual Machines DSv3
+    Series"). Older fixtures put it in skuName instead.
+    """
+    text = f"{item.get('productName', '')} {item.get('skuName', '')}".lower()
+    return "windows" in text
 
 
 def _price_virtual_machine(resource: Dict[str, Any]) -> Dict[str, Any]:
     """
     Look up the hourly price for an Azure Virtual Machine.
 
-    The VM size (e.g. Standard_D2s_v3) is the key identifier.
-    We combine it with the region to get the right price.
+    The API returns Linux and Windows rows for every size (plus Spot and
+    Low Priority). The Windows rate includes the OS licence and is often
+    about double, so the OS decides which row applies:
+        Windows                         -> Windows row
+        Windows with Azure Hybrid Benefit -> Linux row (licence not billed)
+        Linux                           -> Linux row
+        unknown (e.g. old CSV)          -> Linux row, flagged in price_note
     """
     vm_size  = resource.get("size", "")
     location = resource.get("location", "")
+    os_type  = str(resource.get("os_type") or "").strip().lower()
 
     if not vm_size or not location:
         return _empty_price("1 Hour", "missing VM size or location")
 
-    # Azure pricing uses region names in a specific format (e.g. 'eastus')
-    # which matches the location field from the resource manager API
     odata = (
         f"serviceName eq 'Virtual Machines' "
         f"and armSkuName eq '{vm_size}' "
         f"and armRegionName eq '{location}' "
         f"and priceType eq 'Consumption'"
     )
-    return _lookup(odata, "1 Hour", HOURS_PER_MONTH)
+
+    def by_os(rows: list):
+        payg = [i for i in rows if not _is_discounted_capacity(i)]
+        if os_type.startswith("windows") and "hybrid" not in os_type:
+            windows = [i for i in payg if _is_windows_row(i)]
+            return windows, ("Windows rate" if windows
+                             else "no Windows pay-as-you-go row for this size")
+        linux = [i for i in payg if not _is_windows_row(i)]
+        if not linux:
+            return [], "no Linux pay-as-you-go row for this size"
+        if os_type.startswith("windows"):
+            return linux, "Azure Hybrid Benefit: Linux rate, Windows licence not billed"
+        if os_type == "linux":
+            return linux, ""
+        return linux, "OS unknown: Linux rate assumed (Windows costs more)"
+
+    return _lookup(odata, "1 Hour", _monthly_quantity, select=by_os)
+
+
+# Storage account kind -> retail productName, best first.
+_STORAGE_PRODUCTS = {
+    "storagev2":        ["General Block Blob v2"],
+    "blobstorage":      ["Blob Storage"],
+    "storage":          ["General Block Blob"],
+    "blockblobstorage": ["Premium Block Blob"],
+    "filestorage":      ["Files v2", "Premium Files"],
+}
+# ARM redundancy suffix -> the spelling in retail skuName
+_REDUNDANCY = {"RAGRS": "RA-GRS", "RAGZRS": "RA-GZRS"}
 
 
 def _price_storage_account(resource: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Look up the price for an Azure Storage Account.
+    Price PLACEHOLDER_GB of data in an Azure Storage Account.
 
-    Storage accounts don't have a single fixed price — cost depends
-    on the amount of data stored (GB/month). We return the per-GB
-    price for the account's redundancy as a baseline, times a
-    placeholder quantity the user can correct in the CSV.
+    ARM does not say how much data an account holds, so the quantity is
+    a placeholder the user can correct in the CSV. What this gets right
+    is the per-GB rate:
+      - general-purpose v2 and Blob accounts are priced by access tier
+        ("Hot LRS"), not "Standard LRS" (that is the v1 price list);
+        the generic resource list doesn't return the access tier, so
+        Hot (the default) is assumed and said so in price_note;
+      - only "Data Stored" meters of the product that matches the
+        account kind are used, not page blobs, files, tables or queues;
+      - the first volume tier is used (tierMinimumUnits 0), not the
+        cheaper over-50 TB / over-500 TB tiers.
 
-    SKU examples: Standard_LRS, Standard_GRS, Premium_LRS
+    SKU examples: Standard_LRS, Standard_RAGRS, Premium_LRS
     """
-    sku      = resource.get("sku", "Standard_LRS")
+    sku      = resource.get("sku") or "Standard_LRS"
     location = resource.get("location", "")
+    kind     = str(resource.get("kind") or "").strip().lower()
 
     if not location:
         return _empty_price("1 GB/Month", "missing location")
 
-    # Standard_LRS → tier "Standard", redundancy "LRS"
-    redundancy = sku.split("_")[-1] if "_" in sku else "LRS"
-    tier       = sku.split("_")[0] if "_" in sku else "Standard"
+    tier, _, redundancy = sku.partition("_")
+    if not redundancy:
+        tier, redundancy = "Standard", "LRS"
+    redundancy = _REDUNDANCY.get(redundancy.upper(), redundancy)
+
+    notes = [f"placeholder {PLACEHOLDER_GB} GB; actual capacity unknown"]
+    if tier.lower() == "standard" and kind in ("storagev2", "blobstorage"):
+        sku_label = f"Hot {redundancy}"
+        notes.append("Hot access tier assumed")
+    else:
+        sku_label = f"{tier} {redundancy}"
 
     odata = (
         f"serviceName eq 'Storage' "
-        f"and skuName eq '{tier} {redundancy}' "
+        f"and skuName eq '{sku_label}' "
         f"and armRegionName eq '{location}' "
         f"and priceType eq 'Consumption'"
     )
 
-    def capacity_meters(items: list) -> list:
-        # Prefer the data stored (capacity) meter
-        return [
-            i for i in items
+    def capacity_rows(rows: list):
+        stored = [
+            i for i in rows
             if "data stored" in i.get("meterName", "").lower()
-            or "capacity" in i.get("meterName", "").lower()
+            and "disk" not in i.get("meterName", "").lower()
         ]
+        wanted = _STORAGE_PRODUCTS.get(kind, [])
+        chosen, note = [], ""
+        for product in wanted:
+            chosen = [i for i in stored if i.get("productName") == product]
+            if chosen:
+                break
+        if not chosen:
+            chosen = stored
+            if wanted and stored:
+                note = f"no '{wanted[0]}' rows; used another product's rate"
+        # First volume tier only: the 100 GB placeholder never reaches the next one
+        tiers = [float(i.get("tierMinimumUnits") or 0) for i in chosen]
+        first = min(tiers) if tiers else 0.0
+        return [i for i, t in zip(chosen, tiers) if t == first], note
 
-    return _lookup(odata, "1 GB/Month", PLACEHOLDER_GB, narrow=capacity_meters)
+    return _lookup(odata, "1 GB/Month", _storage_quantity, select=capacity_rows,
+                   note="; ".join(notes))
+
+
+# DTU databases: ARM can report the SKU as the objective ("S0") or as the
+# edition plus DTUs (name "Standard", capacity 10). Map the second form.
+_DTU_OBJECTIVES = {
+    "basic":    {5: "B"},
+    "standard": {10: "S0", 20: "S1", 50: "S2", 100: "S3", 200: "S4",
+                 400: "S6", 800: "S7", 1600: "S9", 3000: "S12"},
+    "premium":  {125: "P1", 250: "P2", 500: "P4", 1000: "P6",
+                 1750: "P11", 4000: "P15"},
+}
+_DTU_OBJECTIVE_RE = re.compile(r"^(S\d+|P\d+|B)$", re.I)
+# vCore: GP_Gen5_2, BC_Gen5_8, HS_Gen5_4, GP_S_Gen5_2 (serverless), or
+# the name without the core count plus a separate capacity.
+_VCORE_RE = re.compile(r"^(GP|BC|HS)(_S)?_([A-Za-z0-9]+?)(?:_(\d+))?$", re.I)
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    try:
+        n = int(float(value))
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
 
 
 def _price_sql_database(resource: Dict[str, Any]) -> Dict[str, Any]:
     """
     Look up the price for an Azure SQL Database.
 
-    SQL Database pricing varies greatly by service tier:
-        - DTU model: Basic, Standard (S0-S12), Premium (P1-P15)
-        - vCore model: General Purpose, Business Critical, Hyperscale
+    DTU model (Basic, S0-S12, P1-P15): one price row per objective,
+    billed per day ("1/Day"), so the month is 730/24 days, not 730.
 
-    We use the SKU tier from the resource to build the filter.
+    vCore model (provisioned GP/BC/HS): rows are keyed by armSkuName
+    "SQLDB_<tier>_Compute_<family>_<cores>" and billed per hour. This is
+    compute only: the SQL licence (unless Azure Hybrid Benefit applies)
+    and storage are billed on other meters and are not included.
+
+    Serverless is billed per vCore-second used, so it has no fixed
+    monthly estimate and is reported unsupported.
     """
-    sku      = resource.get("sku", "")
+    sku      = str(resource.get("sku") or "").strip()
     location = resource.get("location", "")
+    capacity = _int_or_none(resource.get("sku_capacity"))
 
     if not location:
-        return _empty_price("1 Hour", "missing location")
+        return _empty_price("1/Day", "missing location")
+    if not sku or sku == "NDF":
+        return _empty_price("1/Day", "missing SKU")
 
-    odata = (
+    base = (
         f"serviceName eq 'SQL Database' "
         f"and armRegionName eq '{location}' "
         f"and priceType eq 'Consumption'"
     )
-    if sku:
-        odata += f" and skuName eq '{sku}'"
 
-    return _lookup(odata, "1 Hour", HOURS_PER_MONTH)
+    vcore = _VCORE_RE.match(sku)
+    if vcore:
+        tier, serverless, family, cores = vcore.groups()
+        if serverless:
+            return _unpriced(STATUS_UNSUPPORTED, "vCore second",
+                             "serverless is billed per vCore-second used; no fixed monthly estimate")
+        cores = _int_or_none(cores) or capacity
+        if not cores:
+            return _empty_price("1 Hour", "vCore database with no core count")
+        arm_sku = f"SQLDB_{tier.upper()}_Compute_{family}_{cores}"
+
+        def compute_rows(rows: list):
+            # Skip the zone-redundancy surcharge rows
+            return [i for i in rows
+                    if "zone redundancy" not in i.get("meterName", "").lower()
+                    and "zone redundancy" not in i.get("skuName", "").lower()], ""
+
+        note = "compute only; storage billed separately"
+        if tier.upper() != "HS":
+            note = "compute only; SQL licence (unless Azure Hybrid Benefit) and storage billed separately"
+        return _lookup(f"{base} and armSkuName eq '{arm_sku}'", "1 Hour",
+                       _monthly_quantity, select=compute_rows, note=note)
+
+    if sku.lower() == "system":
+        # master and other system databases are not billed
+        return {"unit": "N/A", "quantity": 0, "unit_price_usd": 0.0,
+                "estimated_cost_usd": 0.0, "price_status": STATUS_NO_DIRECT_COST,
+                "price_note": "system database (e.g. master): no charge"}
+    if sku.lower() == "elasticpool":
+        return _unpriced(STATUS_UNSUPPORTED, "1/Day",
+                         "database in an elastic pool: cost is billed on the pool")
+
+    objective = sku
+    if not _DTU_OBJECTIVE_RE.match(sku):
+        table = _DTU_OBJECTIVES.get(sku.lower())
+        if table is None:
+            return _unpriced(STATUS_NO_MATCH, "1/Day",
+                             f"SQL SKU '{sku}' is not a known DTU or vCore SKU")
+        objective = table.get(capacity or 0)
+        if objective is None and len(table) == 1:
+            objective = next(iter(table.values()))      # Basic is always 5 DTUs
+        if objective is None:
+            return _empty_price("1/Day", f"{sku} database with unknown DTU count")
+    if objective.lower() == "basic":
+        objective = "B"
+
+    def single_db(rows: list):
+        single = [i for i in rows if "single" in i.get("productName", "").lower()]
+        return single or rows, ""
+
+    return _lookup(f"{base} and skuName eq '{objective.upper()}'",
+                   "1/Day", _monthly_quantity, select=single_db,
+                   note="storage beyond the included amount billed separately")
+
+
+# ARM plan SKU -> retail skuName: "P1v3" -> "P1 v3", "I2v2" -> "I2 v2".
+# "P1mv3" (memory-optimised) is spelled the same in both.
+_ASP_SPACED_RE = re.compile(r"^([A-Za-z]+\d+)(v\d+)$")
+_ASP_USAGE_BILLED = ("dynamic", "elasticpremium", "flexconsumption")
 
 
 def _price_app_service_plan(resource: Dict[str, Any]) -> Dict[str, Any]:
     """
     Look up the price for an Azure App Service Plan.
 
-    App Service Plans are billed by tier and instance size,
-    e.g. B1, S1, P1v2, P2v3.
+    The retail API names SKUs with a space ("P1 v3") where ARM has none
+    ("P1v3"), and has separate Windows and Linux rows. Linux plans have
+    "linux" in their ARM kind. The price is per instance hour, so it is
+    multiplied by the plan's instance count (sku capacity).
     """
-    sku      = resource.get("sku", "")
+    sku      = str(resource.get("sku") or "").strip()
     location = resource.get("location", "")
+    kind     = str(resource.get("kind") or "").lower()
+    tier     = str(resource.get("size") or "").replace(" ", "").lower()
+    instances = _int_or_none(resource.get("sku_capacity"))
 
     if not location:
         return _empty_price("1 Hour", "missing location")
+    if not sku or sku == "NDF":
+        return _empty_price("1 Hour", "missing SKU")
+    if tier in _ASP_USAGE_BILLED or sku.upper().startswith(("Y", "EP", "FC")):
+        return _unpriced(STATUS_UNSUPPORTED, "1 Hour",
+                         f"{sku} plans are billed by usage; no fixed monthly estimate")
 
+    retail_sku = _ASP_SPACED_RE.sub(r"\1 \2", sku)
     odata = (
         f"serviceName eq 'Azure App Service' "
         f"and armRegionName eq '{location}' "
-        f"and priceType eq 'Consumption'"
+        f"and priceType eq 'Consumption' "
+        f"and skuName eq '{retail_sku}'"
     )
-    if sku:
-        odata += f" and armSkuName eq '{sku}'"
+    is_linux = "linux" in kind
 
-    return _lookup(odata, "1 Hour", HOURS_PER_MONTH)
+    def by_os(rows: list):
+        linux = [i for i in rows if "linux" in i.get("productName", "").lower()]
+        windows = [i for i in rows if "linux" not in i.get("productName", "").lower()]
+        if is_linux:
+            return linux, "Linux plan"
+        return windows, "Windows plan" if kind else "OS unknown: Windows rate assumed"
+
+    notes = []
+    if instances is None:
+        notes.append("instance count unknown: 1 assumed")
+
+    return _lookup(odata, "1 Hour",
+                   lambda unit: _monthly_quantity(unit, instances or 1),
+                   select=by_os, note="; ".join(notes))
 
 
 def _price_virtual_network(resource: Dict[str, Any]) -> Dict[str, Any]:

@@ -1,0 +1,19 @@
+{
+ "recorded": "2026-12-09",
+ "source": "https://prices.azure.com/api/retail/prices?api-version=2023-01-01-preview",
+ "filter": "serviceName eq 'SQL Database' and armRegionName eq 'eastus' and priceType eq 'Consumption' and skuName eq 'S0'",
+ "Items": [
+  {
+   "serviceName": "SQL Database",
+   "productName": "SQL Database Single Standard",
+   "skuName": "S0",
+   "meterName": "S0 DTUs",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1/Day",
+   "retailPrice": 0.4839,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  }
+ ]
+}

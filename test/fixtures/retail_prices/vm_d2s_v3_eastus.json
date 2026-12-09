@@ -1,0 +1,79 @@
+{
+ "recorded": "2026-12-09",
+ "source": "https://prices.azure.com/api/retail/prices?api-version=2023-01-01-preview",
+ "filter": "serviceName eq 'Virtual Machines' and armSkuName eq 'Standard_D2s_v3' and armRegionName eq 'eastus' and priceType eq 'Consumption'",
+ "Items": [
+  {
+   "serviceName": "Virtual Machines",
+   "productName": "Virtual Machines DSv3 Series Windows",
+   "skuName": "D2s v3 Low Priority",
+   "meterName": "D2s v3 Low Priority",
+   "armSkuName": "Standard_D2s_v3",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.075,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Virtual Machines",
+   "productName": "Virtual Machines DSv3 Series",
+   "skuName": "D2s v3 Low Priority",
+   "meterName": "D2s v3 Low Priority",
+   "armSkuName": "Standard_D2s_v3",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.019,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Virtual Machines",
+   "productName": "Virtual Machines DSv3 Series",
+   "skuName": "D2s v3 Spot",
+   "meterName": "D2s v3 Spot",
+   "armSkuName": "Standard_D2s_v3",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.019277,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Virtual Machines",
+   "productName": "Virtual Machines DSv3 Series Windows",
+   "skuName": "D2s v3 Spot",
+   "meterName": "D2s v3 Spot",
+   "armSkuName": "Standard_D2s_v3",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.037581,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Virtual Machines",
+   "productName": "Virtual Machines DSv3 Series",
+   "skuName": "D2s v3",
+   "meterName": "D2s v3",
+   "armSkuName": "Standard_D2s_v3",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.096,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Virtual Machines",
+   "productName": "Virtual Machines DSv3 Series Windows",
+   "skuName": "D2s v3",
+   "meterName": "D2s v3",
+   "armSkuName": "Standard_D2s_v3",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.188,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  }
+ ]
+}

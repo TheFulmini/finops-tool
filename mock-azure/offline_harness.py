@@ -61,7 +61,8 @@ def to_sdk(raw: dict) -> Obj:
         name=raw["name"],
         type=raw["type"],
         location=raw.get("location"),          # may be "" on purpose
-        sku=(Obj(name=sku.get("name") or "", tier=sku.get("tier") or "") if sku else None),
+        sku=(Obj(name=sku.get("name") or "", tier=sku.get("tier") or "",
+                 capacity=sku.get("capacity")) if sku else None),
         properties=None,                       # the list API never returns properties
         tags=raw.get("tags") or {},
         kind=raw.get("kind"),
@@ -105,12 +106,17 @@ class _VirtualMachinesApi:
 
     def list_all(self):
         """Like Compute's virtual_machines.list_all(): VM models with a
-        snake_case `.hardware_profile.vm_size`."""
+        snake_case `.hardware_profile.vm_size`, `.storage_profile.os_disk.os_type`
+        and `.license_type`."""
         out = []
         for r in self.raw.get("Microsoft.Compute/virtualMachines", []):
-            hw = (r.get("properties") or {}).get("hardwareProfile") or {}
+            props = r.get("properties") or {}
+            hw = props.get("hardwareProfile") or {}
+            os_type = ((props.get("storageProfile") or {}).get("osDisk") or {}).get("osType")
             out.append(Obj(id=r["id"], name=r["name"], location=r.get("location"),
-                           hardware_profile=Obj(vm_size=hw.get("vmSize"))))
+                           hardware_profile=Obj(vm_size=hw.get("vmSize")),
+                           storage_profile=Obj(os_disk=Obj(os_type=os_type)),
+                           license_type=props.get("licenseType")))
         return out
 
 

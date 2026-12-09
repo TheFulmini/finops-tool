@@ -22,6 +22,7 @@ Artifacts
 
 import csv
 import json
+import re
 import random
 from collections import Counter
 from pathlib import Path
@@ -93,7 +94,8 @@ def tags(env, owner, **extra):
 
 # ── ARM resource builder ───────────────────────────────────────────────────
 def arm(sub, mg, rg, name, rtype, location, sku_name="", sku_tier="", vm_size="",
-        tg=None, kind=None, zones=None, identity=None, props=None, parent_name=None):
+        tg=None, kind=None, zones=None, identity=None, props=None, parent_name=None,
+        sku_capacity=None, os_type=None, license_type=None):
     # A nested type is addressed through its parent in the ARM id path, so the
     # parent segment sits between the parent type and the child type:
     #
@@ -125,11 +127,17 @@ def arm(sub, mg, rg, name, rtype, location, sku_name="", sku_tier="", vm_size=""
         "resourceGroup": rg,
         "managedBy": mg,
         "tags": tg if tg is not None else {},
-        "sku": ({"name": sku_name, "tier": sku_tier} if (sku_name or sku_tier) else None),
+        "sku": ({"name": sku_name, "tier": sku_tier,
+                 **({"capacity": sku_capacity} if sku_capacity is not None else {})}
+                if (sku_name or sku_tier) else None),
         "properties": dict(props or {}),
     }
     if vm_size:
         r["properties"]["hardwareProfile"] = {"vmSize": vm_size}
+    if os_type:
+        r["properties"]["storageProfile"] = {"osDisk": {"osType": os_type}}
+    if license_type:
+        r["properties"]["licenseType"] = license_type
     if kind:
         r["kind"] = kind
     if zones:
@@ -176,11 +184,12 @@ HAND_CRAFTED = {sub: {} for sub in NAME_OF}
 # ── SUB_A: happy path + the nested-parent duplication bug ──────────────────
 HAND_CRAFTED[SUB_A]["Microsoft.Compute/virtualMachines"] = [
     arm(SUB_A, "Workloads", "rg-prod-compute", "vm-prod-web-01", "Microsoft.Compute/virtualMachines", "eastus",
-        vm_size="Standard_D2s_v3", tg=tags("prod", "platform@contoso.example")),
+        vm_size="Standard_D2s_v3", tg=tags("prod", "platform@contoso.example"), os_type="Windows"),
     arm(SUB_A, "Workloads", "rg-prod-compute", "vm-prod-web-02", "Microsoft.Compute/virtualMachines", "eastus",
-        vm_size="Standard_D2s_v3", tg=tags("prod", "platform@contoso.example"), zones=["1"]),
+        vm_size="Standard_D2s_v3", tg=tags("prod", "platform@contoso.example"), zones=["1"],
+        os_type="Windows", license_type="Windows_Server"),
     arm(SUB_A, "Workloads", "rg-prod-compute", "vm-prod-api-01", "Microsoft.Compute/virtualMachines", "eastus",
-        vm_size="Standard_E4s_v3", tg=tags("prod", "api-team@contoso.example"),
+        vm_size="Standard_E4s_v3", tg=tags("prod", "api-team@contoso.example"), os_type="Linux",
         identity={"type": "SystemAssigned", "principalId": "00000000-0000-0000-0000-000000000000"}),
     # Stopped/deallocated VMs are invisible in ARM resource data — still billed 730h
     arm(SUB_A, "Workloads", "rg-prod-compute", "vm-prod-bastion", "Microsoft.Compute/virtualMachines", "westeurope",
@@ -222,12 +231,12 @@ HAND_CRAFTED[SUB_A]["Microsoft.Sql/servers"] = [
         tg=tags("prod", "bi-team@contoso.example")),
 ]
 # Ground truth for nested resources. Each database is listed under the server
-# that really owns it, as (name, sku_name, sku_tier).
+# that really owns it, as (name, sku_name, sku_tier, sku_capacity).
 SQL_GROUND_TRUTH = {
     "rg-prod-sql": {
-        "sql-prod-ecom":   [("maindb", "Standard", "Standard"),
-                            ("auditdb", "Standard", "Standard")],
-        "sql-prod-report": [("dwdb", "Hyperscale", "Hyperscale")],
+        "sql-prod-ecom":   [("maindb", "Standard", "Standard", 10),     # S0
+                            ("auditdb", "Standard", "Standard", 10)],   # S0
+        "sql-prod-report": [("dwdb", "HS_Gen5", "Hyperscale", 2)],     # 2 vCores
     }
 }
 
@@ -241,9 +250,9 @@ def sql_databases(sub, rg):
     path, so a parent-id prefix match is possible.
     """
     for server, dbs in SQL_GROUND_TRUTH.get(rg, {}).items():
-        for name, sku_name, sku_tier in dbs:
+        for name, sku_name, sku_tier, capacity in dbs:
             yield server, arm(sub, "Workloads", rg, name, NESTED_TYPE, "eastus",
-                              sku_name=sku_name, sku_tier=sku_tier,
+                              sku_name=sku_name, sku_tier=sku_tier, sku_capacity=capacity,
                               parent_name=server)
 
 # ── SUB_B: degraded / missing-attribute cases ─────────────────────────────
@@ -401,7 +410,8 @@ def bulk(sub, mg, env, n_vm, n_st, n_sql, n_asp, n_vnet, n_pip, n_aks):
     add("Microsoft.Compute/virtualMachines", [
         arm(sub, mg, f"rg-{env}-compute-{i%4+1}", f"vm-{env}-{RNG.choice(APPS)}-{i:03d}",
             "Microsoft.Compute/virtualMachines", RNG.choice(REGIONS),
-            vm_size=RNG.choice(VM_SIZES), tg=tags(env, f"{env}-team@contoso.example"))
+            vm_size=RNG.choice(VM_SIZES), tg=tags(env, f"{env}-team@contoso.example"),
+            os_type=("Windows" if i % 3 == 0 else "Linux"))
         for i in range(1, n_vm + 1)
     ])
     add("Microsoft.Storage/storageAccounts", [
@@ -419,7 +429,7 @@ def bulk(sub, mg, env, n_vm, n_st, n_sql, n_asp, n_vnet, n_pip, n_aks):
     add("Microsoft.Web/serverFarms", [
         arm(sub, mg, f"rg-{env}-app-{i%2+1}", f"asp-{env}-{i:02d}", "Microsoft.Web/serverFarms",
             RNG.choice(REGIONS), sku_name=RNG.choice(ASP_SKUS), sku_tier="Standard",
-            kind=RNG.choice(["windows", "linux", "app,linux"]),
+            kind=RNG.choice(["windows", "linux", "app,linux"]), sku_capacity=1 + i % 3,
             tg=tags(env, f"{env}-team@contoso.example"))
         for i in range(1, n_asp + 1)
     ])
@@ -466,6 +476,17 @@ def safe_sku(r):
     return sku.get("name") or "", sku.get("tier") or ""
 
 
+def pricing_inputs(r):
+    """(sku_capacity, kind, os_type) as the extractor reports them."""
+    sku = r.get("sku") or {}
+    cap = sku.get("capacity")
+    props = r.get("properties") or {}
+    os_type = ((props.get("storageProfile") or {}).get("osDisk") or {}).get("osType") or ""
+    if os_type == "Windows" and props.get("licenseType") in ("Windows_Server", "Windows_Client"):
+        os_type = "Windows (Azure Hybrid Benefit)"
+    return ("" if cap is None else str(cap)), r.get("kind") or "", os_type
+
+
 def safe_size(r):
     try:
         return r["properties"]["hardwareProfile"]["vmSize"] or ""
@@ -483,7 +504,8 @@ def parse_rg(rid):
 
 
 HDR = ["subscription_id", "subscription_name", "resource_group", "resource_name",
-       "resource_type", "location", "sku", "size"]
+       "resource_type", "location", "sku", "size", "sku_capacity", "kind", "os_type"]
+N_NDF_COLUMNS = 8   # the pricing-input columns stay blank when unknown, not NDF
 
 NORMALIZED = []
 RAW = {}
@@ -515,7 +537,7 @@ for sub, name, state, mg in SUBSCRIPTIONS:
             sk, st = safe_sku(r)
             size = safe_size(r) or st
             NORMALIZED.append((sub, name, parse_rg(r["id"]), r["name"], rtype,
-                               r.get("location") or "", sk, size))
+                               r.get("location") or "", sk, size, *pricing_inputs(r)))
             COUNTED[rtype] += 1
 
     RAW[sub] = raw_block
@@ -544,7 +566,8 @@ for sub, name, state, mg in SUBSCRIPTIONS:
             # ch["name"] is already "server/db", as ARM returns it
             assert ch["name"].startswith(server + "/"), ch["name"]
             NORMALIZED.append((sub, name, prg, ch["name"], NESTED_TYPE,
-                               ch.get("location") or parent.get("location") or "", sk, st))
+                               ch.get("location") or parent.get("location") or "", sk, st,
+                               *pricing_inputs(ch)))
             COUNTED[NESTED_TYPE] += 1
 
 # Disabled subscription keeps its raw data for the skip test
@@ -565,11 +588,12 @@ RAW[SUB_H] = {
 # ══════════════════════════════════════════════════════════════════════════
 
 def item(service, sku, meter, region, price, unit="1 Hour", ptype="Consumption", arm_sku="",
-         extra=None):
+         extra=None, product="", tier_min=0.0):
     d = {
         "currencyCode": "USD", "serviceName": service, "skuName": sku, "meterName": meter,
         "armSkuName": arm_sku or sku, "armRegionName": region, "unitOfMeasure": unit,
         "retailPrice": price, "priceType": ptype, "type": "Consumption",
+        "productName": product, "tierMinimumUnits": tier_min,
     }
     if extra:
         d.update(extra)
@@ -579,29 +603,31 @@ def item(service, sku, meter, region, price, unit="1 Hour", ptype="Consumption",
 PRICES = {}
 TRAPS = {}
 
+# Row shapes follow the live Retail Prices API (checked 2026-12-09; real
+# responses are recorded in test/fixtures/retail_prices/). Prices are mock.
 
-def vm(size, region, price, linux=True):
+
+def vm(size, region, price):
     key = (f"serviceName eq 'Virtual Machines' and armSkuName eq '{size}' "
            f"and armRegionName eq '{region}' and priceType eq 'Consumption'")
-    rows = []
-    if linux:
-        rows.append(item("Virtual Machines", f"{size} (Linux)", f"{size} Base", region, price, arm_sku=size))
-        rows.append(item("Virtual Machines", f"{size} (Windows)", f"{size} Base", region,
-                         round(price * 1.4, 4), arm_sku=size))
-    else:
-        rows.append(item("Virtual Machines", size, f"{size} Base", region, price, arm_sku=size))
-    # Spot row: must be filtered out by _pick_best_price
-    rows.append(item("Virtual Machines", f"{size} Spot", f"{size} Spot", region,
-                     round(price * 0.15, 4), arm_sku=size))
-    # Reservation row: must be filtered out (priceType != Consumption)
-    rows.append(item("Virtual Machines", size, f"{size} 1 Year", region,
-                     round(price * 0.6, 4), ptype="Reservation", arm_sku=size))
+    short = size.replace("Standard_", "").replace("_", " ")
+    series = f"Virtual Machines {short.split()[0]} Series"
+    windows = round(price * 1.4, 4)
+    rows = [
+        item("Virtual Machines", short, short, region, price, arm_sku=size, product=series),
+        item("Virtual Machines", short, short, region, windows, arm_sku=size,
+             product=f"{series} Windows"),
+        # Spot / Low Priority rows: interruptible capacity, must be ignored
+        item("Virtual Machines", f"{short} Spot", f"{short} Spot", region,
+             round(price * 0.15, 4), arm_sku=size, product=series),
+        item("Virtual Machines", f"{short} Low Priority", f"{short} Low Priority", region,
+             round(price * 0.2, 4), arm_sku=size, product=f"{series} Windows"),
+        # Reservation row: must be filtered out (priceType != Consumption)
+        item("Virtual Machines", short, f"{short} 1 Year", region,
+             round(price * 0.6, 4), ptype="Reservation", arm_sku=size, product=series),
+    ]
     PRICES[key] = rows
-    TRAPS[key] = (
-        f"3 candidates; Linux metered {price}, Windows metered {round(price*1.4,4)}. "
-        f"_pick_best_price takes the LOWEST -> Linux price wins for a Windows fleet "
-        f"({price} vs {round(price*1.4,4)}), understating cost by ~29%."
-    )
+    TRAPS[key] = (f"Linux {price}, Windows {windows}: the VM's os_type picks the row.")
 
 
 VM_PRICE_TABLE = {
@@ -620,14 +646,47 @@ for _sz, _p in VM_PRICE_TABLE.items():
 # An unknown SKU simply has no rows. Nothing to add.
 
 # Storage
+REDUNDANCY_SPELLING = {"RAGRS": "RA-GRS", "RAGZRS": "RA-GZRS"}
+
+
 def storage(redundancy, region, price, tier="Standard"):
-    key = (f"serviceName eq 'Storage' and skuName eq '{tier} {redundancy}' "
-           f"and armRegionName eq '{region}' and priceType eq 'Consumption'")
-    PRICES[key] = [
-        item("Storage", f"{tier} {redundancy}", "Write Operations", region, 0.05, "10K"),
-        item("Storage", f"{tier} {redundancy}", "Data Stored", region, price, "1 GB/Month"),
-        item("Storage", f"{tier} {redundancy} Early Delete", "Early Delete", region, 0.01, "1 GB"),
+    red = REDUNDANCY_SPELLING.get(redundancy, redundancy)
+
+    def key(label):
+        return (f"serviceName eq 'Storage' and skuName eq '{label}' "
+                f"and armRegionName eq '{region}' and priceType eq 'Consumption'")
+
+    label = f"{tier} {red}"
+    product = "Premium Block Blob" if tier == "Premium" else "General Block Blob"
+    PRICES[key(label)] = [
+        item("Storage", label, f"{red} Write Operations", region, 0.05, "10K", product=product),
+        item("Storage", label, f"{red} Data Stored", region, price, "1 GB/Month", product=product),
+        # Volume tier for > 500 TB: cheaper, never right for a 100 GB placeholder
+        item("Storage", label, f"{red} Data Stored", region, round(price * 0.92, 4),
+             "1 GB/Month", product=product, tier_min=512000.0),
+        item("Storage", label, "Disk Data Stored", region, 0.135, "1 GB/Month",
+             product="Standard Page Blob"),
+        item("Storage", f"{label} Early Delete", "Early Delete", region, 0.01, "1 GB",
+             product=product),
     ]
+    if tier == "Standard":
+        # General-purpose v2 accounts are priced by access tier ("Hot LRS")
+        hot = f"Hot {red}"
+        hot_price = round(price * 1.15, 4)
+        PRICES[key(hot)] = [
+            item("Storage", hot, f"Hot {red} Write Operations", region, 0.05, "10K",
+                 product="General Block Blob v2"),
+            item("Storage", hot, f"Hot {red} Data Stored", region, hot_price, "1 GB/Month",
+                 product="General Block Blob v2"),
+            item("Storage", hot, f"Hot {red} Data Stored", region, round(hot_price * 0.96, 4),
+                 "1 GB/Month", product="General Block Blob v2", tier_min=51200.0),
+            item("Storage", hot, f"Hot {red} Data Stored", region, round(hot_price * 0.92, 4),
+                 "1 GB/Month", product="General Block Blob v2", tier_min=512000.0),
+            item("Storage", hot, f"Hot {red} Data Stored", region, hot_price, "1 GB/Month",
+                 product="Blob Storage"),
+            item("Storage", hot, f"Hot {red} Data Stored", region, round(hot_price * 1.4, 4),
+                 "1 GB/Month", product="Files v2"),
+        ]
 
 
 for _rg in REGIONS:
@@ -636,27 +695,45 @@ for _rg in REGIONS:
     storage("GZRS", _rg, 0.055); storage("LRS", _rg, 0.15, tier="Premium")
     storage("ZRS", _rg, 0.185, tier="Premium")
 
-# SQL
-for _sku, _p in (("Standard", 0.10), ("GeneralPurpose", 0.2048),
-                 ("BusinessCritical", 0.40), ("Hyperscale", 0.275), ("Serverless", 0.00013)):
-    for _rg in REGIONS:
-        PRICES[f"serviceName eq 'SQL Database' and armRegionName eq '{_rg}' "
-                f"and priceType eq 'Consumption' and skuName eq '{_sku}'"] = [
-            item("SQL Database", _sku, f"{_sku} Compute", _rg, _p)]
+# SQL — DTU objectives are billed per day; vCore compute per hour by armSkuName
+SQL_DTU_PER_DAY = {"B": 0.161, "S0": 0.4839, "S1": 0.9677, "S2": 2.4194, "S3": 4.8387,
+                   "P1": 15.0, "P2": 30.0}
+SQL_VCORE_PER_HOUR = {("GP", 2): 0.304434, ("GP", 4): 0.608868, ("BC", 2): 0.8166,
+                      ("HS", 2): 0.366}
+_DTU_PRODUCT = {"B": "Basic", "S": "Standard", "P": "Premium"}
 for _rg in REGIONS:
-    PRICES[f"serviceName eq 'SQL Database' and armRegionName eq '{_rg}' and priceType eq 'Consumption'"] = [
-        item("SQL Database", "Standard", "S0 Compute", _rg, 0.10),
-        item("SQL Database", "GeneralPurpose", "GP Gen5 Compute", _rg, 0.2048),
-    ]
+    _base = (f"serviceName eq 'SQL Database' and armRegionName eq '{_rg}' "
+             f"and priceType eq 'Consumption'")
+    for _obj, _p in SQL_DTU_PER_DAY.items():
+        PRICES[f"{_base} and skuName eq '{_obj}'"] = [
+            item("SQL Database", _obj, f"{_obj} DTUs", _rg, _p, unit="1/Day",
+                 extra={"armSkuName": ""},
+                 product=f"SQL Database Single {_DTU_PRODUCT[_obj[0]]}")]
+    for (_tier, _cores), _p in SQL_VCORE_PER_HOUR.items():
+        _arm = f"SQLDB_{_tier}_Compute_Gen5_{_cores}"
+        _product = f"SQL Database Single/Elastic Pool {_tier} - Compute Gen5"
+        PRICES[f"{_base} and armSkuName eq '{_arm}'"] = [
+            item("SQL Database", f"{_cores} vCore", "vCore", _rg, _p, arm_sku=_arm,
+                 product=_product),
+            # Zone-redundancy surcharge: an add-on, not the compute price
+            item("SQL Database", f"{_cores} vCore Zone Redundancy", "Zone Redundancy vCore",
+                 _rg, round(_p * 0.6, 6), arm_sku=_arm, product=_product),
+        ]
 
-# App Service — Windows and Linux meters again ambiguous
+# App Service — retail skuName has a space ("P1 v2"); Windows and Linux rows
+_ASP_TIER = {"B": "Basic", "S": "Standard", "P": "Premium", "I": "Isolated"}
 for _sku, _p in (("B1", 0.0175), ("B2", 0.0350), ("B3", 0.0700), ("S1", 0.095),
                  ("S2", 0.190), ("S3", 0.380), ("P0v3", 0.129), ("P1v2", 0.190),
                  ("P2v3", 0.380), ("P3v3", 0.760), ("I1v2", 0.408), ("I2v3", 0.816)):
+    _retail = re.sub(r"^([A-Za-z]+\d+)(v\d+)$", r"\1 \2", _sku)
+    _plan = f"Azure App Service {_ASP_TIER[_sku[0]]}" + (f" {_retail.split()[1]}" if " " in _retail else "") + " Plan"
     for _rg in REGIONS:
         PRICES[f"serviceName eq 'Azure App Service' and armRegionName eq '{_rg}' "
-                f"and priceType eq 'Consumption' and armSkuName eq '{_sku}'"] = [
-            item("Azure App Service", f"{_sku} App", f"{_sku} App", _rg, _p, arm_sku=_sku)]
+               f"and priceType eq 'Consumption' and skuName eq '{_retail}'"] = [
+            item("Azure App Service", _retail, f"{_retail} App", _rg, _p, product=_plan),
+            item("Azure App Service", _retail, f"{_retail} App", _rg, round(_p * 0.55, 4),
+                 product=f"{_plan} - Linux"),
+        ]
 
 # ── Data-quality traps in the price payload ───────────────────────────────
 DQ_TRAPS = {
@@ -732,7 +809,8 @@ def main():
         w = csv.writer(f)
         w.writerow(HDR)
         for row in NORMALIZED:
-            w.writerow([NDF if v == "" else v for v in row])
+            w.writerow([NDF if (v == "" and i < N_NDF_COLUMNS) else v
+                        for i, v in enumerate(row)])
 
     print(f"seed                : {SEED}")
     print(f"subscriptions       : {len(SUBSCRIPTIONS)} "

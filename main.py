@@ -253,6 +253,19 @@ def print_banner(provider_name: str, args: argparse.Namespace) -> None:
 
 # ── Main flow ──────────────────────────────────────────────
 
+def _target_subscriptions(provider, subscription_ids):
+    """
+    The subscriptions a live run covers, as [{"id", "name"}]: the ones
+    named with --subscription, or every enabled one. Same rule as the
+    extractor, so billing reads exactly the subscriptions that were scanned.
+    """
+    subs = provider.get_subscriptions()
+    if subscription_ids:
+        wanted = {s.lower() for s in subscription_ids}
+        subs = [s for s in subs if str(s.get("id", "")).lower() in wanted]
+    return subs
+
+
 def main() -> None:
     args = parse_args()
 
@@ -298,7 +311,11 @@ def main() -> None:
             subscription_ids = args.subscription,
         )
 
-    if not resources:
+    # A live hybrid run goes on with an empty inventory: the subscriptions
+    # may still have billed spend in types the config doesn't scan.
+    billed_only_run = (not args.input and not args.no_pricing
+                       and args.cost_source == "hybrid")
+    if not resources and not billed_only_run:
         warn("[MAIN] No resources found. Nothing to export.")
         sys.exit(0)
 
@@ -330,10 +347,18 @@ def main() -> None:
                 # Live runs list billed items outside the inventory too, so
                 # totals match the bill. A re-priced CSV keeps its own rows.
                 add_unmatched=not args.input,
+                # Live runs read every target subscription, including ones
+                # with nothing in the scanned types.
+                subscriptions=(None if args.input
+                               else _target_subscriptions(provider, args.subscription)),
             )
         else:
             for r in resources:
                 r.update(billing.estimate_fallback(r, "--cost-source estimate"))
+
+    if not resources:
+        warn("[MAIN] No resources and no billed costs found. Nothing to export.")
+        sys.exit(0 if not billing_stats.get("transient_failures") else 2)
 
     if args.tag_columns:
         exporter.add_tag_columns(resources, args.tag_columns)
