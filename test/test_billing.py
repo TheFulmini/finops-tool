@@ -383,6 +383,61 @@ class TestApplyBilledCosts:
 
 # ── CSV, summary, dashboard ────────────────────────────────
 
+class TestSubscriptionsWithoutScannedResources:
+    """
+    Review finding (2026-12-08): a subscription with no row in the scanned
+    types was never queried, so its whole bill was missing from the totals.
+    """
+    OTHER = "00000000-0000-0000-0000-0000000000bb"
+    OTHER_DISK = (f"/subscriptions/{OTHER}/resourceGroups/rg-x/providers/"
+                  "Microsoft.Compute/disks/data-1")
+
+    def test_empty_subscription_is_queried_and_its_charges_listed(self):
+        p = FakeProvider({SUB: [], self.OTHER: [
+            {"resource_id": self.OTHER_DISK, "cost": 12.5, "currency": "EUR",
+             "location": "westeurope"}]})
+        rows, stats = _apply([_inv("vm-1", VM_ID)], p,
+                             subscriptions=[{"id": SUB, "name": "Prod"},
+                                            {"id": self.OTHER, "name": "Shared"}])
+        assert {c[0] for c in p.calls} == {SUB, self.OTHER}
+        disk = [r for r in rows if r["resource_id"] == self.OTHER_DISK]
+        assert len(disk) == 1
+        assert disk[0]["cost"] == 12.5
+        assert disk[0]["subscription_name"] == "Shared"
+        assert disk[0]["subscription_id"] == self.OTHER
+        assert disk[0]["resource_type"] == "Microsoft.Compute/disks"
+        assert stats["unmatched_rows"] == 1
+
+    def test_case_of_ids_does_not_cause_a_second_query(self):
+        p = FakeProvider({SUB: []})
+        _apply([_inv("vm-1", VM_ID)], p, subscriptions=[{"id": SUB.upper(), "name": "Prod"}])
+        assert len(p.calls) == 1
+
+    def test_empty_subscription_failure_is_reported(self):
+        p = FakeProvider({SUB: [], self.OTHER: BillingUnavailable("permission", "403")})
+        rows, stats = _apply([_inv("vm-1", VM_ID)], p,
+                             subscriptions=[{"id": SUB, "name": "Prod"},
+                                            {"id": self.OTHER, "name": "Shared"}])
+        assert self.OTHER in stats["unavailable"]
+        assert len(rows) == 1
+
+    def test_without_the_list_only_inventory_subscriptions_are_read(self):
+        p = FakeProvider({SUB: []})
+        _apply([_inv("vm-1", VM_ID)], p)
+        assert [c[0] for c in p.calls] == [SUB]
+
+
+def test_target_subscriptions_follows_subscription_flag():
+    import main
+
+    class P:
+        def get_subscriptions(self):
+            return [{"id": "AAA", "name": "a"}, {"id": "bbb", "name": "b"}]
+
+    assert [s["id"] for s in main._target_subscriptions(P(), None)] == ["AAA", "bbb"]
+    assert [s["id"] for s in main._target_subscriptions(P(), ["aaa"])] == ["AAA"]
+
+
 def _mixed_rows():
     p = FakeProvider({SUB: [
         {"resource_id": VM_ID, "cost": 40.0, "currency": "EUR", "location": "westeurope"},

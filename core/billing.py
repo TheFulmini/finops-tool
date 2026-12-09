@@ -104,6 +104,7 @@ def apply_billed_costs(
     end: date,
     metric: str = "amortized",
     add_unmatched: bool = True,
+    subscriptions: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Add cost-of-record fields to every row, using billed cost where the
@@ -115,6 +116,11 @@ def apply_billed_costs(
         start, end:    Inclusive billing period.
         metric:        "amortized" or "actual".
         add_unmatched: Append billed resources that are not in `resources`.
+        subscriptions: Every subscription in scope, as [{"id", "name"}].
+                       Those with no scanned resource are queried too, so
+                       spend that sits entirely in unscanned types (disks,
+                       IPs, ...) still reaches the totals. Without it, only
+                       subscriptions that appear in `resources` are read.
 
     Returns:
         (new row list, stats) where stats has per-basis counts,
@@ -128,6 +134,14 @@ def apply_billed_costs(
     label  = _period_label(start, end)
     rows   = [dict(r) for r in resources]
     by_sub = _group_by_subscription(rows)
+    sub_names: Dict[str, str] = {}
+    for sub in subscriptions or []:
+        sid = str(sub.get("id") or "").strip()
+        if not sid:
+            continue
+        sub_names[sid.lower()] = str(sub.get("name") or sid)
+        # Empty group: nothing to match, but billed items are still added
+        by_sub.setdefault(sid.lower(), [])
     stats: Dict[str, Any] = {"unavailable": {}, "transient_failures": 0,
                              "unmatched_rows": 0}
 
@@ -139,7 +153,8 @@ def apply_billed_costs(
     extra_rows: List[Dict[str, Any]] = []
 
     for sub_key, sub_rows in by_sub.items():
-        sub_id = str(sub_rows[0].get("subscription_id") or "").strip()
+        sub_id = (str(sub_rows[0].get("subscription_id") or "").strip()
+                  if sub_rows else _original_case(subscriptions, sub_key))
         if sub_key in ("", NDF.lower()):
             ensure_cost_of_record(sub_rows, "no subscription ID, billed cost not looked up")
             continue
@@ -170,7 +185,8 @@ def apply_billed_costs(
 
         if add_unmatched:
             sub_name = next((r.get("subscription_name") for r in sub_rows
-                             if r.get("subscription_name") not in (None, "", NDF)), sub_id)
+                             if r.get("subscription_name") not in (None, "", NDF)),
+                            sub_names.get(sub_key, sub_id))
             for key, entry in billed.items():
                 if key in matched:
                     continue
@@ -209,6 +225,14 @@ def _norm_id(resource_id: Any) -> str:
     if not isinstance(resource_id, str) or resource_id in ("", NDF):
         return ""
     return resource_id.strip().rstrip("/").lower()
+
+
+def _original_case(subscriptions: Optional[List[Dict[str, str]]], key: str) -> str:
+    for sub in subscriptions or []:
+        sid = str(sub.get("id") or "").strip()
+        if sid.lower() == key:
+            return sid
+    return key
 
 
 def _group_by_subscription(rows: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:

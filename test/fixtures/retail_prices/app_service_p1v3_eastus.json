@@ -1,0 +1,31 @@
+{
+ "recorded": "2026-12-09",
+ "source": "https://prices.azure.com/api/retail/prices?api-version=2023-01-01-preview",
+ "filter": "serviceName eq 'Azure App Service' and armRegionName eq 'eastus' and priceType eq 'Consumption' and skuName eq 'P1 v3'",
+ "Items": [
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Premium v3 Plan",
+   "skuName": "P1 v3",
+   "meterName": "P1 v3 App",
+   "armSkuName": "Standard_P1_v3_Windows",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.315,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Premium v3 Plan - Linux",
+   "skuName": "P1 v3",
+   "meterName": "P1 v3 App",
+   "armSkuName": "Azure_App_Service_Premium_v3_Plan_Linux_P1_v3",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.155,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  }
+ ]
+}

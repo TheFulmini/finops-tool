@@ -118,7 +118,8 @@ def test_guard_end_to_end_sql_rows_are_not_fabricated(run_cli, tmp_path, monkeyp
 
     # and the reported SQL total is the real one
     total = sum(_cost(r) or 0 for r in sql)
-    assert total == pytest.approx((2 * 0.10 + 0.275) * 730, rel=1e-6), total
+    # 2 x S0 at 0.4839 per day + Hyperscale Gen5 2 vCore at 0.366 per hour
+    assert total == pytest.approx(2 * 0.4839 * 730 / 24 + 0.366 * 730, rel=1e-6), total
 
 
 def test_guard_end_to_end_no_pricing_mode(run_cli, tmp_path):
@@ -218,7 +219,8 @@ def test_confirmed_tags_collected_but_never_exported(run_cli, tmp_path, monkeypa
 
     cols = list(H.normalized_rows()[0].keys())
     assert "tags" not in cols and "cost_center" not in cols and "owner" not in cols
-    assert len(cols) == 8
+    # 8 identity/SKU columns + 3 pricing inputs (sku_capacity, kind, os_type)
+    assert len(cols) == 11
 
 
 def test_confirmed_dashboard_crashes_on_the_extractors_own_output(tmp_path):

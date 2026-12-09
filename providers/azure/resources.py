@@ -95,18 +95,24 @@ def _safe_size(resource) -> str:
     return size if isinstance(size, str) else ""
 
 
-def _list_vm_sizes(credential, subscription_id: str) -> Dict[str, str]:
+def _list_vm_details(credential, subscription_id: str) -> Dict[str, Dict[str, str]]:
     """
-    Return {lower-cased VM resource ID: VM size} for every VM in a subscription.
+    Return {lower-cased VM resource ID: {"size": ..., "os_type": ...}} for
+    every VM in a subscription.
 
     Uses the Compute API's virtual_machines.list_all(), one paged call per
     subscription, because the generic resource list does not return VM
     properties. Needs only Reader on the subscription.
 
+    os_type is "Windows", "Linux", "Windows (Azure Hybrid Benefit)" when the
+    VM's licenseType says the Windows licence is brought by the customer,
+    or "" when unknown. Windows pay-as-you-go rates include the licence and
+    are often about double the Linux rate, so pricing needs it.
+
     On failure it warns and returns {}: the VMs are still listed, but with
     no size, and get_resources() reports how many could not be sized.
     """
-    sizes: Dict[str, str] = {}
+    details: Dict[str, Dict[str, str]] = {}
     try:
         compute = ComputeManagementClient(credential, subscription_id)
         for vm in compute.virtual_machines.list_all():
@@ -115,10 +121,48 @@ def _list_vm_sizes(credential, subscription_id: str) -> Dict[str, str]:
             # vm_size is a str; older SDKs typed it as a str-Enum
             size = getattr(size, "value", size)
             if vm.id and size:
-                sizes[vm.id.lower()] = str(size)
+                details[vm.id.lower()] = {"size": str(size), "os_type": _vm_os_type(vm)}
     except HttpResponseError as e:
         warn(f"  [WARN] Could not read VM sizes from the Compute API: {e.message}")
-    return sizes
+    return details
+
+
+def _vm_os_type(vm) -> str:
+    """OS of a Compute VM model, as used for pricing (see _list_vm_details)."""
+    storage = getattr(vm, "storage_profile", None)
+    os_disk = getattr(storage, "os_disk", None) if storage is not None else None
+    os_type = getattr(os_disk, "os_type", None) if os_disk is not None else None
+    os_type = str(getattr(os_type, "value", os_type) or "")
+    if os_type.lower() == "windows":
+        license_type = str(getattr(vm, "license_type", None) or "")
+        if license_type.lower() in ("windows_server", "windows_client"):
+            return "Windows (Azure Hybrid Benefit)"
+        return "Windows"
+    if os_type.lower() == "linux":
+        return "Linux"
+    return ""
+
+
+def _list_vm_sizes(credential, subscription_id: str) -> Dict[str, str]:
+    """{lower-cased VM resource ID: VM size}; see _list_vm_details()."""
+    return {k: v["size"] for k, v in _list_vm_details(credential, subscription_id).items()}
+
+
+def _safe_capacity(resource) -> str:
+    """
+    SKU capacity as text, or "". Its meaning depends on the type: instance
+    count for App Service plans, vCores or DTUs for SQL databases.
+    """
+    sku = getattr(resource, "sku", None)
+    capacity = getattr(sku, "capacity", None) if sku is not None else None
+    if isinstance(capacity, bool) or not isinstance(capacity, (int, float)):
+        return ""
+    return str(int(capacity))
+
+
+def _safe_kind(resource) -> str:
+    kind = getattr(resource, "kind", None)
+    return kind if isinstance(kind, str) else ""
 
 
 def _tags_json(resource) -> str:
@@ -195,7 +239,7 @@ def _list_top_level_resources(
     subscription_id: str,
     subscription_name: str,
     resource_type: str,
-    vm_sizes: Dict[str, str] | None = None,
+    vm_details: Dict[str, Dict[str, str]] | None = None,
 ) -> List[Dict[str, Any]]:
     """
     List resources of a single top-level type within a subscription.
@@ -211,15 +255,15 @@ def _list_top_level_resources(
         subscription_id:   Current subscription ID.
         subscription_name: Human-readable subscription name.
         resource_type:     e.g. "Microsoft.Compute/virtualMachines"
-        vm_sizes:          {lower-cased resource ID: VM size} from
-                           _list_vm_sizes(), used because the list API
+        vm_details:        {lower-cased resource ID: {"size", "os_type"}} from
+                           _list_vm_details(), used because the list API
                            does not return VM properties.
 
     Returns:
         List of normalised resource dicts.
     """
     results = []
-    vm_sizes = vm_sizes or {}
+    vm_details = vm_details or {}
 
     # OData filter narrows results server-side — faster than filtering locally
     filter_expr = f"resourceType eq '{resource_type}'"
@@ -227,7 +271,8 @@ def _list_top_level_resources(
     try:
         for resource in client.resources.list(filter=filter_expr, expand="createdTime,changedTime,provisioningState"):
             sku_name, sku_tier = _safe_sku(resource)
-            size = _safe_size(resource) or vm_sizes.get((resource.id or "").lower(), "")
+            vm = vm_details.get((resource.id or "").lower(), {})
+            size = _safe_size(resource) or vm.get("size", "")
             rg   = _parse_resource_group(resource.id)
 
             results.append({
@@ -239,6 +284,9 @@ def _list_top_level_resources(
                 "location":          resource.location or "",
                 "sku":               sku_name,
                 "size":              size or sku_tier,  # fallback to SKU tier
+                "sku_capacity":      _safe_capacity(resource),
+                "kind":              _safe_kind(resource),
+                "os_type":           vm.get("os_type", ""),
                 "resource_id":       resource.id or "",
                 "tags":              _tags_json(resource),
             })
@@ -395,6 +443,9 @@ def _list_nested_resources(
                 "location":          child.location or owner.location or "",
                 "sku":               sku_name,
                 "size":              sku_tier,
+                "sku_capacity":      _safe_capacity(child),
+                "kind":              _safe_kind(child),
+                "os_type":           "",
                 "resource_id":       child.id or "",
                 "tags":              _tags_json(child),
             })
@@ -442,11 +493,11 @@ def get_resources(
             found = _list_nested_resources(client, sub_id, sub_name, rtype)
         elif rtype.lower() == VM_TYPE.lower():
             # The list API omits VM properties, so sizes come from Compute
-            vm_sizes = _list_vm_sizes(credential, sub_id)
-            found = _list_top_level_resources(client, sub_id, sub_name, rtype, vm_sizes)
+            vm_details = _list_vm_details(credential, sub_id)
+            found = _list_top_level_resources(client, sub_id, sub_name, rtype, vm_details)
             unsized = [r["resource_name"] for r in found if not r["size"]]
             if unsized:
-                warn(f"     [WARN] {len(unsized)} VM(s) have no size and will be priced at $0: "
+                warn(f"     [WARN] {len(unsized)} VM(s) have no size and will be left unpriced: "
                      + ", ".join(unsized[:5]) + (" ..." if len(unsized) > 5 else ""))
         else:
             # e.g. Microsoft.Storage/storageAccounts

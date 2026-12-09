@@ -148,7 +148,19 @@ the others apart: billed EUR and estimated USD are never added together.
 Live runs also add rows for billed items that are not in the scanned
 inventory (managed disks, public IPs, bandwidth, types not in
 `resources.yaml`), with `price_status = not_estimated`, so the total matches
-the bill. `--input` re-pricing keeps the file's own rows.
+the bill. Every target subscription is read, including ones with nothing in
+the scanned types. `--input` re-pricing keeps the file's own rows.
+
+**What the list-price estimate assumes** (see `price_note` on each row):
+
+| Type | Estimate |
+|---|---|
+| Virtual machine | Pay-as-you-go hourly rate x 730 h. The OS (`os_type` column, read from the Compute API) picks the Windows or Linux rate; Windows with Azure Hybrid Benefit gets the Linux rate. Unknown OS: Linux rate, flagged. Deallocated VMs are still counted as running. |
+| SQL database, DTU (Basic/S/P) | Per-day rate x 30.4 days. |
+| SQL database, vCore (GP/BC/HS) | Hourly compute rate x 730 h. **Compute only**: the SQL licence (unless Hybrid Benefit) and storage are not included, so this is low. Serverless has no fixed estimate. |
+| App Service plan | Per-instance hourly rate x 730 h x instance count (`sku_capacity`), Linux or Windows from the plan's `kind`. Consumption/Elastic Premium plans have no fixed estimate. |
+| Storage account | Rate for the first 100 GB band x a **100 GB placeholder** (real usage isn't in ARM). General-purpose v2 accounts assume the Hot access tier. |
+| Virtual network | $0 (no direct charge). |
 
 **Permissions for billed cost:** the identity needs **Cost Management
 Reader** (or Reader) on each subscription. On an Enterprise Agreement the

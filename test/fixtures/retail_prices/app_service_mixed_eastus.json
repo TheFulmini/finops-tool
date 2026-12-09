@@ -1,0 +1,139 @@
+{
+ "recorded": "2026-12-09",
+ "source": "https://prices.azure.com/api/retail/prices?api-version=2023-01-01-preview",
+ "filter": "serviceName eq 'Azure App Service' and armRegionName eq 'eastus' and priceType eq 'Consumption' and (skuName eq 'B1' or skuName eq 'S1' or skuName eq 'P1 v2' or skuName eq 'P1mv3' or skuName eq 'F1' or skuName eq 'P1 mv3')",
+ "Items": [
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Standard Plan",
+   "skuName": "S1",
+   "meterName": "S1 App",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.1,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Premium v2 Plan - Linux",
+   "skuName": "P1 v2",
+   "meterName": "P1 v2 App",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.101,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Free Plan",
+   "skuName": "F1",
+   "meterName": "F1 App",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.0,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Free Plan",
+   "skuName": "F1",
+   "meterName": "F1 App",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.0,
+   "type": "Consumption",
+   "tierMinimumUnits": 10.0
+  },
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Premium v2 Plan",
+   "skuName": "P1 v2",
+   "meterName": "P1 v2 App",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.2,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Premium v3 Plan",
+   "skuName": "P1mv3",
+   "meterName": "P1mv3 App",
+   "armSkuName": "Standard_P1_mv3_Windows",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.346,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Basic Plan - Linux",
+   "skuName": "B1",
+   "meterName": "B1",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.017,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Free Plan - Linux",
+   "skuName": "F1",
+   "meterName": "F1 App",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.0,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Premium v3 Plan - Linux",
+   "skuName": "P1mv3",
+   "meterName": "P1mv3 App",
+   "armSkuName": "Azure_App_Service_Premium_v3_Plan_Linux_P1mv3",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.186,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Standard Plan - Linux",
+   "skuName": "S1",
+   "meterName": "S1 App",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.095,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "Azure App Service",
+   "productName": "Azure App Service Basic Plan",
+   "skuName": "B1",
+   "meterName": "B1 App",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1 Hour",
+   "retailPrice": 0.075,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  }
+ ]
+}

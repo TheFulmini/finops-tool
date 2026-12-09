@@ -1,0 +1,43 @@
+{
+ "recorded": "2026-12-09",
+ "source": "https://prices.azure.com/api/retail/prices?api-version=2023-01-01-preview",
+ "filter": "serviceName eq 'SQL Database' and armRegionName eq 'eastus' and priceType eq 'Consumption' and (skuName eq 'Basic' or skuName eq 'B' or skuName eq 'P1' or skuName eq 'S3')",
+ "Items": [
+  {
+   "serviceName": "SQL Database",
+   "productName": "SQL Database Single Basic",
+   "skuName": "B",
+   "meterName": "B DTU",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1/Day",
+   "retailPrice": 0.161,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "SQL Database",
+   "productName": "SQL Database Single Premium",
+   "skuName": "P1",
+   "meterName": "P1 DTU",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1/Day",
+   "retailPrice": 15.0,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  },
+  {
+   "serviceName": "SQL Database",
+   "productName": "SQL Database Single Standard",
+   "skuName": "S3",
+   "meterName": "S3 DTUs",
+   "armSkuName": "",
+   "armRegionName": "eastus",
+   "unitOfMeasure": "1/Day",
+   "retailPrice": 4.8387,
+   "type": "Consumption",
+   "tierMinimumUnits": 0.0
+  }
+ ]
+}
