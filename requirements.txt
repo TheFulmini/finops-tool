@@ -26,7 +26,6 @@ openpyxl==3.1.5
 colorama==0.4.6
 
 # use the Anthropic library
-anthropic==1.9.0
 
 # testing libraries
 pytest==9.1.1

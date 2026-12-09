@@ -33,7 +33,7 @@ import os
 from datetime import datetime
 
 from core.console import header, success, error, info, dim, highlight, warn
-from core import extractor, pricer, exporter, dashboard, ai_advisor, billing
+from core import extractor, pricer, exporter, dashboard, billing
 
 
 # ── Provider registry ──────────────────────────────────────
@@ -390,26 +390,6 @@ def main() -> None:
         sys.exit(2)
 
     success("[MAIN] All done.\n")
-
-    # # main.py additions
-    # if not args.no_ai:
-    #     from core.ai_advisor import FinOpsAdvisor
-
-    #     advisor = FinOpsAdvisor()
-    #     recommendations = advisor.analyze_costs(priced_data)
-
-    #     # Export recommendations to separate file
-    #     exporter.export_recommendations(
-    #         recommendations, 
-    #         f"{args.output.replace('.csv', '_recommendations.json')}"
-    #     )
-    
-    # # Add recommendations tab to Excel dashboard
-    # if args.dashboard:
-    #     exporter.add_recommendations_to_dashboard(
-    #         args.dashboard, 
-    #         recommendations
-    #     )
 
 
 # ── Entry point ────────────────────────────────────────────

@@ -5,3 +5,4 @@ azure_resources_raw.json
 azure_prices.json
 azure_resources_normalized.csv
 resources_extended.yaml
+.generator.sha256

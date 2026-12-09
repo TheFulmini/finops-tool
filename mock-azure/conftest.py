@@ -7,6 +7,7 @@ reproducible byte for byte from `generate_mock_azure.py` with a fixed seed, so
 they are built on demand instead.
 """
 
+import hashlib
 import subprocess
 
 import pytest
@@ -27,19 +28,37 @@ FIXTURES = (
 )
 
 
+GENERATOR = HERE / "generate_mock_azure.py"
+STAMP     = HERE / ".generator.sha256"
+
+
+def _generator_hash() -> str:
+    return hashlib.sha256(GENERATOR.read_bytes()).hexdigest()
+
+
 def _ensure_fixtures() -> None:
+    """Build the fixtures if any is missing or the generator has changed.
+
+    The stamp holds the hash of the generator that built them, so fixtures
+    left over from an older checkout are rebuilt instead of failing tests
+    for reasons that have nothing to do with the code under test.
+    """
     missing = [f for f in FIXTURES if not (HERE / f).exists()]
-    if not missing:
+    current = _generator_hash()
+    stale = STAMP.read_text().strip() != current if STAMP.exists() else True
+    if not missing and not stale:
         return
     result = subprocess.run(
-        [sys.executable, str(HERE / "generate_mock_azure.py")],
+        [sys.executable, str(GENERATOR)],
         cwd=str(REPO), capture_output=True, text=True, timeout=300,
     )
     if result.returncode != 0:
+        reason = f"{', '.join(missing)} missing" if missing else "generator changed"
         raise RuntimeError(
-            "could not generate the mock Azure fixtures "
-            f"({', '.join(missing)} missing):\n{result.stdout}\n{result.stderr}"
+            f"could not generate the mock Azure fixtures ({reason}):\n"
+            f"{result.stdout}\n{result.stderr}"
         )
+    STAMP.write_text(current)
 
 
 _ensure_fixtures()

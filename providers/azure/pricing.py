@@ -53,6 +53,15 @@ STATUS_INVALID_PRICE   = "invalid_price"     # API row unusable (bad/negative)
 COSTED_STATUSES = {STATUS_PRICED, STATUS_NO_DIRECT_COST}
 
 
+def _q(value: Any) -> str:
+    """An OData string literal: quoted, with embedded quotes doubled.
+
+    Filter values come from ARM or from an --input CSV, so a stray quote
+    must not end the literal early and turn the filter into a 400.
+    """
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 class PriceLookupError(Exception):
     """The Retail Prices API could not be reached or kept failing."""
 
@@ -434,8 +443,8 @@ def _price_virtual_machine(resource: Dict[str, Any]) -> Dict[str, Any]:
 
     odata = (
         f"serviceName eq 'Virtual Machines' "
-        f"and armSkuName eq '{vm_size}' "
-        f"and armRegionName eq '{location}' "
+        f"and armSkuName eq {_q(vm_size)} "
+        f"and armRegionName eq {_q(location)} "
         f"and priceType eq 'Consumption'"
     )
 
@@ -508,8 +517,8 @@ def _price_storage_account(resource: Dict[str, Any]) -> Dict[str, Any]:
 
     odata = (
         f"serviceName eq 'Storage' "
-        f"and skuName eq '{sku_label}' "
-        f"and armRegionName eq '{location}' "
+        f"and skuName eq {_q(sku_label)} "
+        f"and armRegionName eq {_q(location)} "
         f"and priceType eq 'Consumption'"
     )
 
@@ -587,7 +596,7 @@ def _price_sql_database(resource: Dict[str, Any]) -> Dict[str, Any]:
 
     base = (
         f"serviceName eq 'SQL Database' "
-        f"and armRegionName eq '{location}' "
+        f"and armRegionName eq {_q(location)} "
         f"and priceType eq 'Consumption'"
     )
 
@@ -611,7 +620,7 @@ def _price_sql_database(resource: Dict[str, Any]) -> Dict[str, Any]:
         note = "compute only; storage billed separately"
         if tier.upper() != "HS":
             note = "compute only; SQL licence (unless Azure Hybrid Benefit) and storage billed separately"
-        return _lookup(f"{base} and armSkuName eq '{arm_sku}'", "1 Hour",
+        return _lookup(f"{base} and armSkuName eq {_q(arm_sku)}", "1 Hour",
                        _monthly_quantity, select=compute_rows, note=note)
 
     if sku.lower() == "system":
@@ -641,7 +650,7 @@ def _price_sql_database(resource: Dict[str, Any]) -> Dict[str, Any]:
         single = [i for i in rows if "single" in i.get("productName", "").lower()]
         return single or rows, ""
 
-    return _lookup(f"{base} and skuName eq '{objective.upper()}'",
+    return _lookup(f"{base} and skuName eq {_q(objective.upper())}",
                    "1/Day", _monthly_quantity, select=single_db,
                    note="storage beyond the included amount billed separately")
 
@@ -678,9 +687,9 @@ def _price_app_service_plan(resource: Dict[str, Any]) -> Dict[str, Any]:
     retail_sku = _ASP_SPACED_RE.sub(r"\1 \2", sku)
     odata = (
         f"serviceName eq 'Azure App Service' "
-        f"and armRegionName eq '{location}' "
+        f"and armRegionName eq {_q(location)} "
         f"and priceType eq 'Consumption' "
-        f"and skuName eq '{retail_sku}'"
+        f"and skuName eq {_q(retail_sku)}"
     )
     is_linux = "linux" in kind
 
