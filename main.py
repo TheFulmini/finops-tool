@@ -391,26 +391,6 @@ def main() -> None:
 
     success("[MAIN] All done.\n")
 
-    # # main.py additions
-    # if not args.no_ai:
-    #     from core.ai_advisor import FinOpsAdvisor
-
-    #     advisor = FinOpsAdvisor()
-    #     recommendations = advisor.analyze_costs(priced_data)
-
-    #     # Export recommendations to separate file
-    #     exporter.export_recommendations(
-    #         recommendations, 
-    #         f"{args.output.replace('.csv', '_recommendations.json')}"
-    #     )
-    
-    # # Add recommendations tab to Excel dashboard
-    # if args.dashboard:
-    #     exporter.add_recommendations_to_dashboard(
-    #         args.dashboard, 
-    #         recommendations
-    #     )
-
 
 # ── Entry point ────────────────────────────────────────────
 
